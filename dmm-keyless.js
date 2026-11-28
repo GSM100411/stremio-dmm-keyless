@@ -1,0 +1,246 @@
+const ADDONS = [
+  { name: 'Torrentio', baseUrl: 'https://torrentio.strem.fun' },
+  { name: 'Peerflix', baseUrl: 'https://addon.peerflix.mov' }
+];
+
+const REGEX = {
+  SEASON_EPISODE: /\bS(\d{1,2})[\s._-]*E(\d{1,3})\b/i,
+  CROSS_EPISODE: /\b(\d{1,2})x(\d{1,3})\b/i,
+  SEASON: /\b(?:S|Season|Saison)\s*(\d{1,2})\b/i,
+  EPISODE: /\b(?:E|Episode|Épisode)\s*(\d{1,3})\b/i,
+  YEAR: /\b(19|20)\d{2}\b/,
+  IMDB_ID: /^tt\d{5,}$/i,
+  HEX_HASH: /^[0-9a-f]{40}$/i,
+  HASH_IN_URL: /(?<![0-9a-f])([0-9a-f]{40})(?![0-9a-f])/i,
+  SEEDERS: /👤\s*(\d+)/,
+  SIZE: /💾\s*([\d.,]+\s*[KMGT]i?B)/i,
+  WHITESPACE: /\s+/,
+  REGION: /\b(?:USA|US|UK|AU|CA)\b/i,
+  NOISE_TOKENS: /(?<![a-z0-9])(?:2160p|1080p|720p|480p|4k|uhd|blu-?ray|bdrip|brrip|web-?dl|webrip|hdtv|dvdrip|x264|x265|h264|h265|hevc|av1|10bit|8bit|remux|aac|ac3|dts|ddp?5[.\s]?1|atmos)(?![a-z0-9])/i
+};
+
+function cleanQuery(query) {
+  const cleaned = query
+    .replace(REGEX.NOISE_TOKENS, ' ')
+    .replace(REGEX.WHITESPACE, ' ')
+    .trim();
+  return cleaned || query.trim();
+}
+
+function titleQuery(query) {
+  const cleaned = cleanQuery(query);
+  const stripped = cleaned
+    .replace(REGEX.SEASON_EPISODE, ' ')
+    .replace(REGEX.CROSS_EPISODE, ' ')
+    .replace(REGEX.SEASON, ' ')
+    .replace(REGEX.EPISODE, ' ')
+    .replace(REGEX.WHITESPACE, ' ')
+    .trim();
+  return stripped || cleaned;
+}
+
+function titleQueries(query) {
+  const base = titleQuery(query);
+  const candidates = new Set([base]);
+  const withoutRegion = base.replace(REGEX.REGION, ' ').replace(REGEX.WHITESPACE, ' ').trim();
+  if (withoutRegion) candidates.add(withoutRegion);
+  return Array.from(candidates);
+}
+
+function parseSeasonEpisode(query) {
+  const seMatch = query.match(REGEX.SEASON_EPISODE);
+  if (seMatch) {
+    const season = parseInt(seMatch[1]);
+    if (season) return { season, episode: parseInt(seMatch[2]) || null };
+  }
+  const crossMatch = query.match(REGEX.CROSS_EPISODE);
+  if (crossMatch) {
+    const season = parseInt(crossMatch[1]);
+    if (season) return { season, episode: parseInt(crossMatch[2]) || null };
+  }
+  const seasonMatch = query.match(REGEX.SEASON);
+  const episodeMatch = query.match(REGEX.EPISODE);
+  const season = seasonMatch ? parseInt(seasonMatch[1]) : null;
+  const episode = episodeMatch ? parseInt(episodeMatch[1]) : null;
+  if (season === null && episode === null) return null;
+  return { season: season || 1, episode };
+}
+
+function rootUrl(baseUrl) {
+  const trimmed = baseUrl.trim().replace(/\/$/, '');
+  const root = trimmed.substringBefore?.('/api/torznab') || trimmed.split('/api/torznab')[0];
+  return root.replace(/\/api$/, '').replace(/\/$/, '') || 'https://debridmediamanager.com';
+}
+
+function buildTitleSearchUrl(baseUrl, query) {
+  const root = rootUrl(baseUrl);
+  return `${root}/api/search/title?keyword=${encodeURIComponent(query)}`;
+}
+
+function parseTitleResults(body) {
+  try {
+    const data = JSON.parse(body);
+    const results = data.results || [];
+    return results
+      .map(item => {
+        const imdbId = (item.imdbid || item.id || '').trim();
+        if (!REGEX.IMDB_ID.test(imdbId)) return null;
+        const type = (item.type || '').toLowerCase();
+        if (!['movie', 'show', 'series'].includes(type)) return null;
+        return {
+          imdbId,
+          type,
+          title: item.title || '',
+          year: item.year ? parseInt(item.year) : null,
+          score: item.score ? parseInt(item.score) : 0,
+          distance: item.distance ? parseInt(item.distance) : 0
+        };
+      })
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function selectTitle(results, query) {
+  if (!results.length) return null;
+  const seasonEpisode = parseSeasonEpisode(query);
+  const typeHint = seasonEpisode ? 'show' : query.toLowerCase().includes('movie') ? 'movie' : null;
+  const yearMatch = query.match(REGEX.YEAR);
+  const year = yearMatch ? parseInt(yearMatch[0]) : null;
+
+  let candidates = results.filter(m => 
+    !typeHint || m.type === typeHint || (typeHint === 'show' && m.type === 'series')
+  );
+  if (!candidates.length) candidates = results;
+
+  const relevant = candidates.filter(m => m.score > 0 || m.distance === 0);
+  if (!relevant.length) return null;
+
+  if (year) {
+    const withYear = relevant.find(m => m.year === year);
+    if (withYear) return withYear;
+  }
+  return relevant[0];
+}
+
+function buildStreamUrl(addonBaseUrl, imdbId, type, season, episode) {
+  const kind = (type === 'show' || type === 'series') ? 'series' : 'movie';
+  const id = (kind === 'series' && season != null && episode != null)
+    ? `${imdbId}:${season}:${episode}`
+    : imdbId;
+  return `${addonBaseUrl.replace(/\/$/, '')}/realdebrid=real-debrid-key/stream/${kind}/${id}.json`;
+}
+
+function parseSize(sizeText) {
+  if (!sizeText) return 0;
+  const match = sizeText.match(/([\d.,]+)\s*([KMGT]i?B)/i);
+  if (!match) return 0;
+  const value = parseFloat(match[1].replace(',', '.'));
+  const unit = match[2].toUpperCase();
+  const multipliers = { B: 1, KB: 1e3, KIB: 1024, MB: 1e6, MIB: 1024**2, GB: 1e9, GIB: 1024**3, TB: 1e12, TIB: 1024**4 };
+  return Math.floor(value * (multipliers[unit] || 1));
+}
+
+function formatSize(bytes) {
+  if (!bytes) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (bytes >= 1024 && i < units.length - 1) {
+    bytes /= 1024;
+    i++;
+  }
+  return `${bytes.toFixed(1)} ${units[i]}`;
+}
+
+function parseStreams(body, source, fallbackTitle, rdSelected, cachedOnly, seasonOnly) {
+  try {
+    const data = JSON.parse(body);
+    const streams = data.streams || [];
+    const items = [];
+
+    for (const stream of streams) {
+      const item = parseStreamItem(stream, source, fallbackTitle, rdSelected, cachedOnly, seasonOnly);
+      if (item) items.push(item);
+    }
+    return mergeItems(items);
+  } catch {
+    return [];
+  }
+}
+
+function parseStreamItem(stream, source, fallbackTitle, rdSelected, cachedOnly, seasonOnly) {
+  const name = stream.name || '';
+  const rawTitle = stream.title || '';
+  const lines = rawTitle.split('\n');
+  const releaseTitle = lines[0]?.trim() || '';
+  const metadata = lines.slice(1).join(' ');
+  const filename = stream.behaviorHints?.filename?.trim() || '';
+  const title = releaseTitle || filename || fallbackTitle;
+  if (!title) return null;
+  if (seasonOnly != null && !matchesSeason(title, seasonOnly)) return null;
+
+  const url = stream.url || '';
+  const hash = (stream.infoHash || url.match(REGEX.HASH_IN_URL)?.[1] || '').toLowerCase();
+  if (!REGEX.HEX_HASH.test(hash)) return null;
+
+  const cached = name.toLowerCase().startsWith('[rd+]');
+  if (cachedOnly && !cached) return null;
+
+  const seeders = parseInt(metadata.match(REGEX.SEEDERS)?.[1] || '0');
+  const sizeText = metadata.match(REGEX.SIZE)?.[1];
+  const sizeBytes = parseSize(sizeText);
+
+  const variantSource = filename || url.split(`/${hash}/`)[1] || hash;
+  const episodeMarker = variantSource.match(REGEX.SEASON_EPISODE)?.[0] || variantSource.match(REGEX.CROSS_EPISODE)?.[0];
+  const isFileVariant = episodeMarker && variantSource !== hash;
+  const variantId = isFileVariant ? `${hash}|${variantSource}` : hash;
+
+  const displayTitle = filename && episodeMarker && !title.toLowerCase().includes(episodeMarker.toLowerCase())
+    ? `${title} — ${filename.split('/').pop()}`
+    : title;
+
+  const magnet = `magnet:?xt=urn:btih:${hash}&dn=${encodeURIComponent(displayTitle)}`;
+
+  return {
+    id: variantId,
+    title: displayTitle,
+    sizeBytes,
+    formattedSize: formatSize(sizeBytes),
+    seeders: Math.max(0, seeders),
+    leechers: 0,
+    magnetUrl: magnet,
+    pageUrl: '',
+    sourceId: source.id,
+    sourceName: source.name,
+    uploadDateMillis: 0,
+    isRss: true,
+    cachedBy: rdSelected && cached ? ['real-debrid'] : [],
+    cacheCheckedBy: rdSelected ? ['real-debrid'] : []
+  };
+}
+
+function matchesSeason(title, season) {
+  return new RegExp(`(?i)(?<![a-z0-9])(?:s|season|saison)\\s*0?${season}(?!\\d)`).test(title);
+}
+
+function mergeItems(items) {
+  const merged = new Map();
+  for (const item of items) {
+    const existing = merged.get(item.id);
+    if (!existing) {
+      merged.set(item.id, item);
+    } else {
+      merged.set(item.id, {
+        ...existing,
+        seeders: Math.max(existing.seeders, item.seeders),
+        cachedBy: [...new Set([...existing.cachedBy, ...item.cachedBy])],
+        cacheCheckedBy: [...new Set([...existing.cacheCheckedBy, ...item.cacheCheckedBy])]
+      });
+    }
+  }
+  return Array.from(merged.values())
+    .sort((a, b) => b.seeders - a.seeders || b.sizeBytes - a.sizeBytes);
+}
+
+export { ADDONS, cleanQuery, titleQueries, parseSeasonEpisode, buildTitleSearchUrl, parseTitleResults, selectTitle, buildStreamUrl, parseStreams };

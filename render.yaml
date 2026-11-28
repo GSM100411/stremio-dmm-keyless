@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: stremio-dmm-keyless
+    runtime: node
+    plan: free
+    buildCommand: npm ci --only=production
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: BASE_URL
+        fromService:
+          type: web
+          name: stremio-dmm-keyless
+          property: host
+    healthCheckPath: /manifest.json
+    autoDeploy: true

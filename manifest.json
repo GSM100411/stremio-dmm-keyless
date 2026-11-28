@@ -1,0 +1,17 @@
+{
+  "id": "org.stremio.dmm.keyless",
+  "version": "1.0.0",
+  "name": "DMM Keyless (Debrid Media Manager)",
+  "description": "Access DMM results via free addons (Torrentio, Peerflix) without paid sponsor API key",
+  "logo": "https://debridmediamanager.com/favicon.ico",
+  "background": "https://debridmediamanager.com/banner.png",
+  "types": ["movie", "series"],
+  "resources": ["stream", "meta"],
+  "catalogs": [],
+  "idPrefixes": ["dmm:"],
+  "contactEmail": "",
+  "behaviorHints": {
+    "configurable": true,
+    "configurationRequired": false
+  }
+}
