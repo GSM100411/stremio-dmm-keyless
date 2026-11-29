@@ -951,7 +951,7 @@ function makeConfigureHtml(configParam, baseUrl) {
           const newManifestUrl = origin + '/' + encoded + '/manifest.json';
           const newConfigureUrl = origin + '/' + encoded + '/configure';
           document.getElementById('manifestUrl').textContent = newManifestUrl;
-          document.getElementById('installLink').href = 'stremio://' + newManifestUrl.replace(/^https?:\/\//, '');
+          document.getElementById('installLink').href = 'stremio://' + newManifestUrl.replace(new RegExp('^https?://'), '');
           history.replaceState(null, '', newConfigureUrl);
           showToast('Configuration saved! URL updated.');
         } catch (e) {
