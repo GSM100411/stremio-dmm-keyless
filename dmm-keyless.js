@@ -197,20 +197,29 @@ function formatSize(bytes) {
   return `${text} ${units[i]}`;
 }
 
-function parseStreams(body, source, fallbackTitle, rdSelected, cachedOnly, seasonOnly) {
+function parseStreamsDetailed(body, source, fallbackTitle, rdSelected, cachedOnly, seasonOnly) {
+  const stats = { total: 0, kept: 0, invalidTitle: 0, invalidHash: 0, seasonMismatch: 0, parseError: 0 };
   try {
     const data = JSON.parse(body);
     const streams = data.streams || [];
+    stats.total = streams.length;
     const items = [];
 
     for (const stream of streams) {
-      const item = parseStreamItem(stream, source, fallbackTitle, rdSelected, cachedOnly, seasonOnly);
+      const item = parseStreamItem(stream, source, fallbackTitle, rdSelected, cachedOnly, seasonOnly, stats);
       if (item) items.push(item);
     }
-    return mergeItems(items);
+    stats.kept = items.length;
+    const merged = mergeItems(items);
+    return { items: merged, stats };
   } catch {
-    return [];
+    stats.parseError += 1;
+    return { items: [], stats };
   }
+}
+
+function parseStreams(body, source, fallbackTitle, rdSelected, cachedOnly, seasonOnly) {
+  return parseStreamsDetailed(body, source, fallbackTitle, rdSelected, cachedOnly, seasonOnly).items;
 }
 
 const FREE_CACHE_PREFIX = {
@@ -247,7 +256,7 @@ function extractFileIdx(url, hash, stream) {
   return null;
 }
 
-function parseStreamItem(stream, source, fallbackTitle, rdSelected, cachedOnly, seasonOnly) {
+function parseStreamItem(stream, source, fallbackTitle, rdSelected, cachedOnly, seasonOnly, stats) {
   const name = stream.name || '';
   const rawTitle = stream.title || '';
   const lines = rawTitle.split('\n');
@@ -255,12 +264,21 @@ function parseStreamItem(stream, source, fallbackTitle, rdSelected, cachedOnly, 
   const metadata = lines.slice(1).join(' ');
   const filename = stream.behaviorHints?.filename?.trim() || '';
   const title = releaseTitle || filename || fallbackTitle;
-  if (!title) return null;
-  if (seasonOnly != null && !matchesSeason(title, seasonOnly)) return null;
+  if (!title) {
+    if (stats) stats.invalidTitle += 1;
+    return null;
+  }
+  if (seasonOnly != null && !matchesSeason(title, seasonOnly)) {
+    if (stats) stats.seasonMismatch += 1;
+    return null;
+  }
 
   const url = stream.url || '';
   const hash = (stream.infoHash || url.match(REGEX.HASH_IN_URL)?.[1] || '').toLowerCase();
-  if (!REGEX.HEX_HASH.test(hash)) return null;
+  if (!REGEX.HEX_HASH.test(hash)) {
+    if (stats) stats.invalidHash += 1;
+    return null;
+  }
 
   const freeCachedService = detectFreeCacheService(name);
   const freeCached = !!freeCachedService;
@@ -336,4 +354,4 @@ function mergeItems(items) {
     .sort((a, b) => b.seeders - a.seeders || b.sizeBytes - a.sizeBytes);
 }
 
-export { ADDONS, cleanQuery, titleQueries, parseSeasonEpisode, buildTitleSearchUrl, parseTitleResults, selectTitle, buildStreamUrl, parseStreams, mergeItems, parseSize, formatSize };
+export { ADDONS, cleanQuery, titleQueries, parseSeasonEpisode, buildTitleSearchUrl, parseTitleResults, selectTitle, buildStreamUrl, parseStreams, parseStreamsDetailed, mergeItems, parseSize, formatSize };

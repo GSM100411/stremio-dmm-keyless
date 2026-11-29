@@ -1,7 +1,10 @@
 const MODES = new Set([
+  'cache-resolution-size',
+  'cache-resolution-seeders',
   'cache-resolution',
   'cache-seeders',
   'cache-size',
+  'resolution-cache-size',
   'resolution-cache',
   'seeders',
   'size'
@@ -16,6 +19,16 @@ export function sortItems(items, { mode = 'cache-seeders', cached = () => false,
 
   return [...items].sort((a, b) => {
     switch (selected) {
+      case 'cache-resolution-size':
+        return isCached(b) - isCached(a)
+          || resolution(b) - resolution(a)
+          || size(b) - size(a)
+          || seeders(b) - seeders(a);
+      case 'cache-resolution-seeders':
+        return isCached(b) - isCached(a)
+          || resolution(b) - resolution(a)
+          || seeders(b) - seeders(a)
+          || size(b) - size(a);
       case 'cache-resolution':
         return isCached(b) - isCached(a)
           || resolution(b) - resolution(a)
@@ -23,6 +36,11 @@ export function sortItems(items, { mode = 'cache-seeders', cached = () => false,
           || size(b) - size(a);
       case 'cache-size':
         return isCached(b) - isCached(a)
+          || size(b) - size(a)
+          || seeders(b) - seeders(a);
+      case 'resolution-cache-size':
+        return resolution(b) - resolution(a)
+          || isCached(b) - isCached(a)
           || size(b) - size(a)
           || seeders(b) - seeders(a);
       case 'resolution-cache':

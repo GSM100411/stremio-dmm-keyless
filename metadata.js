@@ -29,7 +29,7 @@ const LANGUAGE_PATTERNS = [
   ['RO', /\b(?:ROMANIAN|ROU|RON)\b/i]
 ];
 
-const TWO_LETTER_LANG = /(?:^|[^A-Za-z0-9])(EN|FR|ES|DE|IT|PT|RU|PL|CZ|NL|SE|NO|DK|FI|UK|HU|RO|TR|AR|HI|TA|TE|KO|JA|ZH)(?=[^A-Za-z0-9]|$)/g;
+const TWO_LETTER_LANG = /(?:^|[^A-Za-z0-9])(EN|FR|ES|DE|IT|PT|RU|PL|CZ|NL|SE|NO|DK|FI|UK|HU|RO|TR|AR|HI|TA|TE|KO|JA|ZH)(?=[^A-Za-z0-9]|$)/gi;
 const TWO_LETTER_MAP = {
   EN: 'EN', FR: 'FR', ES: 'ESP', DE: 'DE', IT: 'IT', PT: 'PT', RU: 'RUS', PL: 'PL', CZ: 'CZ',
   NL: 'NL', SE: 'SWE', NO: 'NOR', DK: 'DAN', FI: 'FIN', UK: 'UKR', HU: 'HUN', RO: 'RO',
@@ -50,7 +50,8 @@ export function detectLanguages(text) {
   TWO_LETTER_LANG.lastIndex = 0;
   let match;
   while ((match = TWO_LETTER_LANG.exec(source)) !== null) {
-    add(TWO_LETTER_MAP[match[1]] || match[1]);
+    const code = match[1].toUpperCase();
+    add(TWO_LETTER_MAP[code] || code);
     if (match.index === TWO_LETTER_LANG.lastIndex) TWO_LETTER_LANG.lastIndex++;
   }
 
@@ -62,11 +63,22 @@ export function detectLanguages(text) {
 
 // "subs", "sub", "subtitles", "subbed", "softsub", "hardsub", "vostfr",
 // "sdh", "multi(-sub)", and uppercase "CC" all imply subtitles.
-const SUB_MARKER = /(?:\b(?:subs?|subtitles?|subbed|softsubs?|hardsubs?|vostfr|vost|mst|sdh|multi(?:subs?|subbed)?)\b|\be[-_. ]?subs?\b|[A-Za-z]{2,3}[-_. ]?subs?\b|\bsubs?[-_. ]?(?:en|fr|es|de|it|pt|ru|pl|cz|nl|se|no|dk|fi|uk|hu|ro|tr|ar|hi|ta|te|ko|ja|zh)\b|\bCC\b)/i;
+// Language prefixes are restricted to known codes so words such as "resub"
+// or "presub" are not mistaken for subtitle tags.
+const SUB_LANG_CODES = 'en|fr|es|de|it|pt|ru|pl|cz|nl|se|no|dk|fi|uk|hu|ro|tr|ar|hi|ta|te|ko|ja|zh|eng|fre|fra|spa|rus|ita|ger|por|pol|ces|cze|nld|dut|swe|nor|dan|fin|ukr|heb|gre|ell|hun|rou|ron|tur|ara|hin|tam|tel|kor|jpn|jap|chi|zho';
+const SUB_MARKER = new RegExp(
+  `(?:\\b(?:subs?|subtitles?|subbed|softsubs?|hardsubs?|vostfr|vost|mst|sdh|multi(?:subs?|subbed)?)\\b`
+  + `|\\be[-_. ]?subs?\\b`
+  + `|\\b(?:${SUB_LANG_CODES})[-_. ]?subs?\\b`
+  + `|\\bsubs?[-_. ]?(?:${SUB_LANG_CODES})\\b)`,
+  'i'
+);
+// Uppercase-only "CC" (closed captions); lowercase "cc" is too noisy.
+const CC_MARKER = /\bCC\b/;
 
 export function detectSubtitles(text) {
   const source = text || '';
-  if (!SUB_MARKER.test(source)) return { present: false, languages: [] };
+  if (!SUB_MARKER.test(source) && !CC_MARKER.test(source)) return { present: false, languages: [] };
 
   const languages = [];
   const add = (code) => {
@@ -86,11 +98,11 @@ export function detectSubtitles(text) {
   while ((match = beforeMarker.exec(source)) !== null) addAll(match[1]);
 
   // Language code glued to a subtitle marker: "ENGSUBS", "FRsub", "Rus-Sub".
-  const codeBefore = /([A-Za-z]{2,3})[-_. ]?subs?\b/gi;
+  const codeBefore = new RegExp(`\\b(${SUB_LANG_CODES})[-_. ]?subs?\\b`, 'gi');
   while ((match = codeBefore.exec(source)) !== null) addAll(match[1]);
 
   // Subtitle marker followed by a language code: "Subs FR", "sub-eng".
-  const codeAfter = /\bsubs?[-_. ]?([A-Za-z]{2,3})\b/gi;
+  const codeAfter = new RegExp(`\\bsubs?[-_. ]?(${SUB_LANG_CODES})\\b`, 'gi');
   while ((match = codeAfter.exec(source)) !== null) addAll(match[1]);
 
   // Bracketed/parenthesised language tags anywhere in the release name
@@ -105,7 +117,11 @@ export function detectSubtitles(text) {
   if (/\bvost(?:fr)?\b/i.test(source)) add('FR');
 
   // "MULTI" is a strong (if imperfect) indicator of multiple subtitle tracks.
-  if (/\bmulti\b/i.test(source)) add('MULTI');
+  // It usually implies several audio languages too, so harvest them as well.
+  if (/\bmulti\b/i.test(source)) {
+    addAll(source);
+    add('MULTI');
+  }
 
   if (languages.includes('MULTI')) {
     return { present: true, languages: ['MULTI', ...languages.filter((code) => code !== 'MULTI').slice(0, 4)] };

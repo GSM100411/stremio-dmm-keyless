@@ -87,3 +87,40 @@ test('detectLanguages still recognises full names and codes', () => {
   assert.ok(has(detectLanguages('ITA ENG SPA POL'), 'ESP'));
   assert.ok(has(detectLanguages('ITA ENG SPA POL'), 'PL'));
 });
+
+test('uppercase CC detected, lowercase cc not', () => {
+  const cc = detectSubtitles('Movie 2020 1080p BluRay CC');
+  assert.equal(cc.present, true);
+  const lc = detectSubtitles('Movie 2020 1080p BluRay cc');
+  assert.equal(lc.present, false);
+});
+
+test('resub / presub not false-positive subtitle markers', () => {
+  assert.equal(detectSubtitles('Movie.resub.1080p').present, false);
+  assert.equal(detectSubtitles('Movie presub 1080p').present, false);
+  assert.equal(detectSubtitles('Movie subs 1080p').present, true); // real subs
+});
+
+test('MULTI harvests all languages from full release name', () => {
+  const result = detectSubtitles('Movie.2021.1080p.BluRay.MULTI.TRUEFRENCH.ENG.AC3.x265');
+  assert.equal(result.present, true);
+  assert.ok(has(result.languages, 'MULTI'));
+  assert.ok(has(result.languages, 'FR'));
+  assert.ok(has(result.languages, 'EN'));
+});
+
+test('extended language codes before sub marker', () => {
+  const ger = detectSubtitles('Movie 2023 1080p GERsub');
+  assert.ok(has(ger.languages, 'DE'));
+  const ita = detectSubtitles('Movie 2023 1080p ITA.SUBS');
+  assert.ok(has(ita.languages, 'IT'));
+  const spa = detectSubtitles('Movie 2023 1080p SPAsub');
+  assert.ok(has(spa.languages, 'ESP'));
+});
+
+test('extended language codes after sub marker', () => {
+  const ger = detectSubtitles('Movie 2023 1080p SUBS DE');
+  assert.ok(has(ger.languages, 'DE'));
+  const por = detectSubtitles('Movie 2023 1080p subs pt');
+  assert.ok(has(por.languages, 'PT'));
+});

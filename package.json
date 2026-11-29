@@ -1,6 +1,6 @@
 {
   "name": "stremio-dmm-keyless-addon",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "description": "Stremio addon for DMM (Debrid Media Manager) using free addons without paid API key",
   "main": "index.js",
   "scripts": {

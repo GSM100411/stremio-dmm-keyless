@@ -7,13 +7,14 @@ import { dirname, join } from 'path';
 import {
   ADDONS,
   buildStreamUrl,
-  parseStreams,
+  parseStreamsDetailed,
   mergeItems
 } from './dmm-keyless.js';
 import { DEBRID_SERVICES, checkCacheForHashes } from './debrid.js';
 import { resolveDebridStream, supportsResolve } from './resolve.js';
 import { detectLanguages, detectSubtitles } from './metadata.js';
 import { sortItems as sortByMode } from './sorting.js';
+import { createFilter, resolutionRank } from './filters.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -33,8 +34,6 @@ app.use(cors({
 app.use(express.json());
 
 const MANIFEST_BASE = JSON.parse(readFileSync(join(__dirname, 'manifest.json'), 'utf-8'));
-
-const RESOLUTION_RANK = { '480p': 480, '720p': 720, '1080p': 1080, '2160p': 2160, '4k': 2160 };
 
 /* ------------------------------------------------------------------ *
  * Configuration helpers
@@ -78,8 +77,17 @@ function getDefaultConfig() {
     filters: {
       minResolution: '',
       maxResolution: '',
-      excludeKeywords: 'CAM,TS,TC,SCREENER,3D,HDCAM,WORKPRINT',
+      excludeKeywords: '3D',
       languageExclude: '',
+      audioLanguageInclude: '',
+      audioLanguageExclude: '',
+      subtitleLanguageInclude: '',
+      subtitleLanguageExclude: '',
+      only4k: false,
+      only1080p: false,
+      remuxOnly: false,
+      hdrOnly: false,
+      excludeCam: true,
       timeoutMs: 7000
     }
   };
@@ -274,27 +282,6 @@ function extractRichMeta(text) {
   };
 }
 
-function resolutionRank(resolution) {
-  if (!resolution) return null;
-  const key = String(resolution).toLowerCase();
-  if (RESOLUTION_RANK[key] != null) return RESOLUTION_RANK[key];
-  const match = key.match(/(\d{3,4})/);
-  return match ? parseInt(match[1], 10) : null;
-}
-
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function buildKeywordRegexes(csv) {
-  if (!csv) return [];
-  return csv
-    .split(',')
-    .map((entry) => entry.trim())
-    .filter(Boolean)
-    .map((keyword) => new RegExp(`(^|[^a-z0-9])${escapeRegExp(keyword)}([^a-z0-9]|$)`, 'i'));
-}
-
 function isCached(item, config) {
   if (config._hasDebridKeys) {
     if (item.cachedBy && item.cachedBy.length) return true;
@@ -303,28 +290,6 @@ function isCached(item, config) {
     return false;
   }
   return !!item.freeCached;
-}
-
-function passesFilters(item, config, excludeRegexes, languageRegexes) {
-  const text = item.searchText || item.title || '';
-
-  if (config.debrid.hideUncached && !isCached(item, config)) {
-    return false;
-  }
-
-  // Word-boundary matching so "TS" does NOT match "DTS" and "CAM" does not match "Camera".
-  if (excludeRegexes.some((re) => re.test(text))) return false;
-  if (languageRegexes.some((re) => re.test(text))) return false;
-
-  const rank = resolutionRank(extractMeta(text).resolution);
-  if (rank != null) {
-    const minRank = resolutionRank(config.filters.minResolution);
-    const maxRank = resolutionRank(config.filters.maxResolution);
-    if (minRank != null && rank < minRank) return false;
-    if (maxRank != null && rank > maxRank) return false;
-  }
-
-  return true;
 }
 
 function sortItems(items, config) {
@@ -617,6 +582,9 @@ function makeConfigureHtml(configParam, baseUrl) {
         <div>
           <label for="sortMode">Sort Mode</label>
           <select id="sortMode" name="sorting.mode">
+            <option value="cache-resolution-size" ${config.sorting.mode === 'cache-resolution-size' ? 'selected' : ''}>Cache → Resolution → Size ↓</option>
+            <option value="cache-resolution-seeders" ${config.sorting.mode === 'cache-resolution-seeders' ? 'selected' : ''}>Cache → Resolution → Seeders ↓</option>
+            <option value="resolution-cache-size" ${config.sorting.mode === 'resolution-cache-size' ? 'selected' : ''}>Resolution → Cache → Size ↓</option>
             <option value="cache-resolution" ${config.sorting.mode === 'cache-resolution' ? 'selected' : ''}>Cache first, then Resolution ↓</option>
             <option value="cache-seeders" ${config.sorting.mode === 'cache-seeders' ? 'selected' : ''}>Cache first, then Seeders ↓</option>
             <option value="cache-size" ${config.sorting.mode === 'cache-size' ? 'selected' : ''}>Cache first, then Size ↓</option>
@@ -631,6 +599,16 @@ function makeConfigureHtml(configParam, baseUrl) {
         </div>
       </div>
       <p class="hint">Leave empty for unlimited (returns every filtered result). A value of 100-200 keeps Stremio fast.</p>
+    </div>
+
+    <div class="card">
+      <h2>⚡ Presets</h2>
+      <p class="hint">Apply a preset, then Save & Generate New URL.</p>
+      <div class="btn-group">
+        <button type="button" class="btn btn-secondary" onclick="applyPreset('uhd')">🎬 4K / HDR</button>
+        <button type="button" class="btn btn-secondary" onclick="applyPreset('cache')">⚡ Débrid Cache Only</button>
+        <button type="button" class="btn btn-secondary" onclick="applyPreset('balanced')">⚖️ Équilibré</button>
+      </div>
     </div>
 
     <div class="card">
@@ -675,9 +653,46 @@ function makeConfigureHtml(configParam, baseUrl) {
         <p class="hint">Whole-word match: "TS" will not remove "DTS". Streams containing these words will be hidden.</p>
       </div>
       <div class="section">
-        <label for="languageExclude">Exclude Languages (comma-separated)</label>
+        <label for="languageExclude">Exclude Languages (comma-separated) <em style="color:#8b949e">(legacy text match)</em></label>
         <input type="text" id="languageExclude" name="filters.languageExclude" value="${escapeHtml(config.filters.languageExclude)}" placeholder="HINDI, TAMIL, KOREAN...">
-        <p class="hint">Streams with these language indicators will be filtered out.</p>
+        <p class="hint">Streams with these language indicators will be filtered out. Use the dedicated audio/subtitle fields below for precise filtering.</p>
+      </div>
+      <div class="section">
+        <h3 style="margin: 8px 0 4px; font-size: 0.95rem; color: #58a6ff;">Quick Quality Filters</h3>
+        <div class="toggle-group">
+          <label><input type="checkbox" name="filters.only4k" ${config.filters.only4k ? 'checked' : ''}><span>4K / 2160p only</span></label>
+          <label><input type="checkbox" name="filters.only1080p" ${config.filters.only1080p ? 'checked' : ''}><span>1080p only</span></label>
+          <label><input type="checkbox" name="filters.remuxOnly" ${config.filters.remuxOnly ? 'checked' : ''}><span>REMUX only</span></label>
+          <label><input type="checkbox" name="filters.hdrOnly" ${config.filters.hdrOnly ? 'checked' : ''}><span>DV / HDR10 only</span></label>
+          <label><input type="checkbox" name="filters.excludeCam" ${config.filters.excludeCam !== false ? 'checked' : ''}><span>Exclude CAM / TS / TC / SCREENER</span></label>
+        </div>
+      </div>
+      <div class="section">
+        <h3 style="margin: 8px 0 4px; font-size: 0.95rem; color: #58a6ff;">Audio & Subtitle Language Filters</h3>
+        <div class="row">
+          <div>
+            <label for="audioInclude">Audio Languages to Keep</label>
+            <input type="text" id="audioInclude" name="filters.audioLanguageInclude" value="${escapeHtml(config.filters.audioLanguageInclude)}" placeholder="FR, EN, MULTI">
+            <p class="hint">Comma-separated. MULTI matches any multi-language stream.</p>
+          </div>
+          <div>
+            <label for="audioExclude">Audio Languages to Exclude</label>
+            <input type="text" id="audioExclude" name="filters.audioLanguageExclude" value="${escapeHtml(config.filters.audioLanguageExclude)}" placeholder="HINDI, TAMIL...">
+            <p class="hint">Streams with these audio languages will be hidden.</p>
+          </div>
+        </div>
+        <div class="row">
+          <div>
+            <label for="subInclude">Subtitle Languages to Keep</label>
+            <input type="text" id="subInclude" name="filters.subtitleLanguageInclude" value="${escapeHtml(config.filters.subtitleLanguageInclude)}" placeholder="FR, EN, MULTI">
+            <p class="hint">Comma-separated. MULTI matches multi-sub streams.</p>
+          </div>
+          <div>
+            <label for="subExclude">Subtitle Languages to Exclude</label>
+            <input type="text" id="subExclude" name="filters.subtitleLanguageExclude" value="${escapeHtml(config.filters.subtitleLanguageExclude)}" placeholder="AR, HE...">
+            <p class="hint">Streams with these subtitle languages will be hidden.</p>
+          </div>
+        </div>
       </div>
       <div class="row">
         <div>
@@ -688,7 +703,20 @@ function makeConfigureHtml(configParam, baseUrl) {
       <p class="hint">Timeout per source (Torrentio, Peerflix), fetched in parallel. Keep ≤ 8000ms so Stremio does not time out.</p>
     </div>
 
-    <div class="btn-group">
+    <div class="card">
+      <h2>📤 Import / Export</h2>
+      <div class="btn-group" style="margin-bottom: 12px;">
+        <button type="button" class="btn btn-secondary" onclick="copyConfigJson(this)">📋 Copy JSON</button>
+        <button type="button" class="btn btn-secondary" onclick="copyConfigBase64(this)">📋 Copy Base64</button>
+      </div>
+      <div class="section">
+        <label for="configImport">Import JSON or Base64</label>
+        <textarea id="configImport" rows="4" placeholder="Paste JSON or Base64URL config here..."></textarea>
+        <div class="btn-group">
+          <button type="button" class="btn btn-secondary" onclick="importConfig()">📥 Import</button>
+        </div>
+      </div>
+    </div>
       <button type="submit" class="btn btn-primary">💾 Save & Generate New URL</button>
       <button type="button" class="btn btn-secondary" onclick="resetToDefaults()">🔄 Reset to Defaults</button>
     </div>
@@ -721,9 +749,36 @@ function makeConfigureHtml(configParam, baseUrl) {
             highway: { enabled: false, apiKey: '' }
           }
         },
-        filters: { minResolution: '', maxResolution: '', excludeKeywords: 'CAM,TS,TC,SCREENER,3D,HDCAM,WORKPRINT', languageExclude: '', timeoutMs: 7000 }
+        filters: {
+          minResolution: '', maxResolution: '', excludeKeywords: '3D', languageExclude: '',
+          audioLanguageInclude: '', audioLanguageExclude: '',
+          subtitleLanguageInclude: '', subtitleLanguageExclude: '',
+          only4k: false, only1080p: false, remuxOnly: false, hdrOnly: false,
+          excludeCam: true, timeoutMs: 7000
+        }
       };
     }
+
+    const PRESETS = {
+      uhd: {
+        'sorting.mode': 'cache-resolution-size',
+        'filters.only4k': true,
+        'filters.hdrOnly': true,
+        'debrid.hideUncached': false
+      },
+      cache: {
+        'sorting.mode': 'cache-resolution-size',
+        'debrid.hideUncached': true
+      },
+      balanced: {
+        'sorting.mode': 'cache-seeders',
+        'debrid.hideUncached': false,
+        'filters.only4k': false,
+        'filters.hdrOnly': false,
+        'filters.remuxOnly': false,
+        'filters.excludeCam': true
+      }
+    };
 
     function setNested(obj, path, value) {
       const keys = path.split('.');
@@ -753,7 +808,62 @@ function makeConfigureHtml(configParam, baseUrl) {
     function encodeConfig(config) {
       const json = JSON.stringify(config);
       const b64 = btoa(unescape(encodeURIComponent(json)));
-      return b64.replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+      return b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
+
+    function decodeImport(text) {
+      const trimmed = text.trim();
+      if (!trimmed) return null;
+      if (trimmed.startsWith('{')) {
+        try { return JSON.parse(trimmed); } catch { return null; }
+      }
+      try {
+        let b64 = trimmed.replace(/-/g, '+').replace(/_/g, '/');
+        while (b64.length % 4) b64 += '=';
+        const json = decodeURIComponent(escape(atob(b64)));
+        return JSON.parse(json);
+      } catch { return null; }
+    }
+
+    function setField(name, value) {
+      const form = document.getElementById('configForm');
+      const el = form.elements.namedItem(name);
+      if (!el) return;
+      if (el.type === 'checkbox') el.checked = !!value;
+      else el.value = value == null ? '' : value;
+    }
+
+    function applyPreset(name) {
+      const preset = PRESETS[name]; if (!preset) return;
+      for (const [k, v] of Object.entries(preset)) setField(k, v);
+      const config = collectConfig();
+      document.getElementById('configPreview').textContent = JSON.stringify(config, null, 2);
+      showToast('Preset applied: ' + name + '. Click Save to apply.');
+    }
+
+    function importConfig() {
+      const text = document.getElementById('configImport').value;
+      const config = decodeImport(text);
+      if (!config) { showToast('Invalid config (JSON or Base64 expected).'); return; }
+      populateForm(config);
+      document.getElementById('configPreview').textContent = JSON.stringify(collectConfig(), null, 2);
+      showToast('Config imported. Click Save to apply.');
+    }
+
+    function copyConfigJson(btn) {
+      const text = JSON.stringify(collectConfig(), null, 2);
+      navigator.clipboard.writeText(text).then(() => {
+        btn.textContent = 'Copied!'; btn.classList.add('copied');
+        setTimeout(() => { btn.textContent = '📋 Copy JSON'; btn.classList.remove('copied'); }, 2000);
+      });
+    }
+
+    function copyConfigBase64(btn) {
+      const text = encodeConfig(collectConfig());
+      navigator.clipboard.writeText(text).then(() => {
+        btn.textContent = 'Copied!'; btn.classList.add('copied');
+        setTimeout(() => { btn.textContent = '📋 Copy Base64'; btn.classList.remove('copied'); }, 2000);
+      });
     }
 
     document.getElementById('configForm').addEventListener('submit', (e) => {
@@ -763,7 +873,7 @@ function makeConfigureHtml(configParam, baseUrl) {
       const origin = window.location.origin;
       const newUrl = origin + '/' + encoded + '/manifest.json';
       document.getElementById('manifestUrl').textContent = newUrl;
-      document.getElementById('installLink').href = 'stremio://' + newUrl.replace(/^https?:\\/\\//, '');
+      document.getElementById('installLink').href = 'stremio://' + newUrl.replace(/^https?:\/\//, '');
       document.getElementById('configPreview').textContent = JSON.stringify(config, null, 2);
       showToast('Configuration saved! New manifest URL generated above.');
     });
@@ -942,8 +1052,8 @@ async function handleStreamRequest(req, res, config, configParam) {
       ADDONS.map(async (addon) => {
         const streamUrl = buildStreamUrl(addon.baseUrl, imdbId, type, season, episode);
         const body = await fetchJsonWithTimeout(streamUrl, addon.name, timeoutMs);
-        const items = parseStreams(body, { id: 'dmm', name: 'DMM' }, imdbId, true, false, null);
-        return { name: addon.name, items };
+        const { items, stats } = parseStreamsDetailed(body, { id: 'dmm', name: 'DMM' }, imdbId, true, false, null);
+        return { name: addon.name, items, stats };
       })
     );
 
@@ -951,8 +1061,14 @@ async function handleStreamRequest(req, res, config, configParam) {
     let all = [];
     for (const result of settled) {
       if (result.status === 'fulfilled') {
-        perSource.push(`${result.value.name}=${result.value.items.length}`);
-        all = all.concat(result.value.items);
+        const { name, items, stats } = result.value;
+        const skips = [];
+        if (stats.invalidTitle) skips.push(`title:${stats.invalidTitle}`);
+        if (stats.invalidHash) skips.push(`hash:${stats.invalidHash}`);
+        if (stats.seasonMismatch) skips.push(`season:${stats.seasonMismatch}`);
+        if (stats.parseError) skips.push(`parse:${stats.parseError}`);
+        perSource.push(`${name}=${stats.total}${skips.length ? `(${skips.join(',')})` : ''}`);
+        all = all.concat(items);
       } else {
         perSource.push(`failed(${result.reason && result.reason.message ? result.reason.message : result.reason})`);
       }
@@ -992,11 +1108,24 @@ async function handleStreamRequest(req, res, config, configParam) {
       }
     }
 
-    const excludeRegexes = buildKeywordRegexes(config.filters.excludeKeywords);
-    const languageRegexes = buildKeywordRegexes(config.filters.languageExclude);
+    const filter = createFilter(config, {
+      isCached: (item) => isCached(item, config),
+      meta: (item) => extractMeta(item.searchText || item.title || ''),
+      rich: (item) => extractRichMeta(item.searchText || item.title || ''),
+      rank: (item) => resolutionRank(extractMeta(item.searchText || item.title || '').resolution)
+    });
 
     const cachedCount = merged.filter((item) => isCached(item, config)).length;
-    let filtered = merged.filter((item) => passesFilters(item, config, excludeRegexes, languageRegexes));
+    const subtitleCount = merged.filter(
+      (item) => extractRichMeta(item.searchText || item.title || '').subtitles.present
+    ).length;
+    const filterStats = {};
+    let filtered = [];
+    for (const item of merged) {
+      const reason = filter(item);
+      if (reason) filterStats[reason] = (filterStats[reason] || 0) + 1;
+      else filtered.push(item);
+    }
     filtered = sortItems(filtered, config);
     const filteredCount = filtered.length;
     if (limit != null) filtered = filtered.slice(0, limit);
@@ -1007,7 +1136,17 @@ async function handleStreamRequest(req, res, config, configParam) {
       .map((service) => (service.error ? `${service.id}:err(${service.error})` : `${service.id}:${service.cached}`))
       .join(',');
 
-    console.log(`[stream] ${label} sources[${perSource.join(', ')}] merged=${merged.length} cached=${cachedCount} cache[${cacheSummary}] filtered=${filteredCount} returned=${streams.length} in ${Date.now() - startedAt}ms`);
+    const filterSummary = Object.entries(filterStats)
+      .sort((a, b) => b[1] - a[1])
+      .map(([reason, count]) => `${reason}:${count}`)
+      .join(',') || 'none';
+
+    console.log(
+      `[stream] diag ${label} ${type}/${id} sort=${config.sorting.mode} limit=${limit == null ? 'unlimited' : limit} `
+      + `raw[${perSource.join(', ')}] total=${all.length} merged=${merged.length} duplicates=${all.length - merged.length} `
+      + `cached=${cachedCount}/${merged.length} cache[${cacheSummary}] subs=${subtitleCount} `
+      + `filter{${filterSummary}} kept=${filteredCount} returned=${streams.length} in ${Date.now() - startedAt}ms`
+    );
 
     res.json({ streams });
   } catch (err) {
