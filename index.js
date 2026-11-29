@@ -1126,16 +1126,21 @@ app.get('/play/:token/:hash/:fileIdx', async (req, res) => {
 
   const { token, hash, fileIdx } = req.params;
 
-  let payload;
+let payload;
   try {
-    payload = JSON.parse(Buffer.from(token, 'base64url').toString('utf-8'));
-  } catch {
+    const decoded = Buffer.from(token, 'base64url').toString('utf-8');
+    console.log('[play] Raw decoded token:', decoded);
+    payload = JSON.parse(decoded);
+  } catch (e) {
+    console.error('[play] Token decode error:', e.message);
     return res.status(400).send('Invalid playback token');
   }
 
   const serviceId = payload && payload.s;
   const apiKey = payload && payload.k;
+  console.log('[play] Parsed token:', { serviceId, apiKey: apiKey ? 'SET' : 'NOT SET', rawApiKey: payload.k });
   const definition = DEBRID_SERVICES[serviceId];
+  console.log('[play] DEBRID_SERVICES keys:', Object.keys(DEBRID_SERVICES), 'serviceId:', serviceId, 'definition:', definition ? 'FOUND' : 'NOT FOUND', 'supportsResolve:', supportsResolve(serviceId));
   if (!definition || !supportsResolve(serviceId) || !apiKey) {
     return res.status(400).send('Unsupported debrid service');
   }
@@ -1146,6 +1151,7 @@ app.get('/play/:token/:hash/:fileIdx', async (req, res) => {
   const parsedIdx = fileIdx === 'null' || fileIdx === '' ? null : Number.parseInt(fileIdx, 10);
   const timeoutMs = Number(process.env.RESOLVE_TIMEOUT_MS) || 20000;
 
+  console.log(`[play] Resolving ${serviceId}/${hash}/${fileIdx} (filename: ${req.query.filename || 'none'})`);
   try {
     const url = await resolveDebridStream({
       serviceId,
@@ -1155,6 +1161,7 @@ app.get('/play/:token/:hash/:fileIdx', async (req, res) => {
       filename: typeof req.query.filename === 'string' ? req.query.filename : '',
       timeoutMs
     });
+    console.log(`[play] Resolved ${serviceId}/${hash} -> ${url}`);
     res.redirect(302, url);
   } catch (err) {
     const message = err && err.message ? err.message : String(err);

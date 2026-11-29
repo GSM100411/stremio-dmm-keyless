@@ -108,11 +108,14 @@ async function resolveRealDebrid({ apiKey, infoHash, fileIdx, filename, timeoutM
   const auth = { Authorization: `Bearer ${apiKey}` };
   const form = { 'Content-Type': 'application/x-www-form-urlencoded' };
   const magnet = magnetFor(infoHash, filename);
+  console.log(`[RD] Resolving ${infoHash} with fileIdx=${fileIdx}, filename=${filename || 'none'}`);
 
   const list = await fetchJson(`${base}/torrents?limit=100`, { headers: auth }, timeoutMs, 'Real-Debrid list');
+  console.log('[RD] Torrent list fetched, count:', Array.isArray(list) ? list.length : 0);
   const existing = Array.isArray(list)
     ? list.find((torrent) => String(torrent.hash || '').toLowerCase() === infoHash)
     : null;
+  if (existing) console.log('[RD] Found existing torrent:', existing.id, existing.hash);
 
   let torrentId = existing ? existing.id : null;
   if (!torrentId) {
@@ -137,9 +140,12 @@ async function resolveRealDebrid({ apiKey, infoHash, fileIdx, filename, timeoutM
   if (!torrentId) throw new Error('Real-Debrid: no torrent id');
 
   let info = await fetchJson(`${base}/torrents/info/${torrentId}`, { headers: auth }, timeoutMs, 'Real-Debrid info');
+  console.log('[RD] Torrent info status:', info?.status, 'files:', info?.files?.length || 0);
   if (info && info.status === 'waiting_files_selection') {
     const files = info.files || [];
+    console.log('[RD] Files available:', files.map(f => ({ id: f.id, path: f.path, size: f.bytes, selected: f.selected })));
     const selected = fileIdx != null && files[fileIdx] ? files[fileIdx] : files[largestFileIndex(files)];
+    console.log('[RD] Selected file:', selected ? { id: selected.id, path: selected.path, size: selected.bytes } : 'none');
     if (selected && selected.id != null) {
       await fetchJson(`${base}/torrents/selectFiles/${torrentId}`, {
         method: 'POST',
@@ -172,6 +178,8 @@ async function resolveRealDebrid({ apiKey, infoHash, fileIdx, filename, timeoutM
   }, { timeoutMs, label: 'Real-Debrid download' });
 
   const link = info.links[fileIdx != null && info.links[fileIdx] ? fileIdx : 0] || info.links[0];
+  console.log('[RD] Available links:', info.links);
+  console.log('[RD] Selected link index:', fileIdx != null && info.links[fileIdx] ? fileIdx : 0, 'link:', link);
   if (!link) throw new Error('Real-Debrid: no link');
 
   const unlocked = await fetchJson(`${base}/unrestrict/link`, {
@@ -179,6 +187,7 @@ async function resolveRealDebrid({ apiKey, infoHash, fileIdx, filename, timeoutM
     headers: { ...auth, ...form },
     body: new URLSearchParams({ link }).toString()
   }, timeoutMs, 'Real-Debrid unlock');
+  console.log('[RD] Unrestrict response:', unlocked);
   if (!unlocked || !unlocked.download) throw new Error('Real-Debrid: no download URL');
   return unlocked.download;
 }
@@ -442,9 +451,11 @@ export async function resolveDebridStream({ serviceId, apiKey, infoHash, fileIdx
   const cacheKey = `${serviceId}:${keyHash(apiKey)}:${hash}:${idx == null ? 'null' : idx}`;
   const cached = cacheGet(resolveCache, cacheKey);
   if (cached) {
+    console.log(`[resolve] Cache HIT for ${serviceId}/${hash}/${idx}`);
     if (cached.error) throw new Error(cached.error);
     return cached.url;
   }
+  console.log(`[resolve] Cache MISS for ${serviceId}/${hash}/${idx}, resolving...`);
 
   const budget = Math.max(5000, Math.min(Number(timeoutMs) || 20000, 60000));
   try {
@@ -457,10 +468,12 @@ export async function resolveDebridStream({ serviceId, apiKey, infoHash, fileIdx
     });
     if (!url) throw new Error('Resolver returned no URL');
     cacheSet(resolveCache, cacheKey, { url }, RESOLVE_TTL);
+    console.log(`[resolve] Resolved ${serviceId}/${hash}/${idx} -> ${url.substring(0, 80)}...`);
     return url;
   } catch (err) {
     const message = err && err.message ? err.message : String(err);
     cacheSet(resolveCache, cacheKey, { error: message }, NEG_TTL);
+    console.error(`[resolve] ERROR ${serviceId}/${hash}/${idx}: ${message}`);
     throw new Error(message);
   }
 }
