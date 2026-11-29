@@ -955,16 +955,16 @@ function makeConfigureHtml(configParam, baseUrl) {
         setTimeout(() => { toast.style.animation = 'slideOut 0.3s'; setTimeout(() => toast.remove(), 300); }, 3000);
       }
 
-      // Attach event listeners after DOM is ready
-      document.addEventListener('DOMContentLoaded', () => {
+      // Attach event listeners immediately (script runs at end of body, DOMContentLoaded already fired)
+      (function attach() {
         // Preset buttons
         document.querySelectorAll('[data-preset]').forEach(btn => {
           btn.addEventListener('click', () => applyPreset(btn.dataset.preset));
         });
         // Import/Export buttons
-        const copyJsonBtn = document.querySelector('[onclick*="copyConfigJson"]') || document.getElementById('copyJsonBtn');
-        const copyB64Btn = document.querySelector('[onclick*="copyConfigBase64"]') || document.getElementById('copyB64Btn');
-        const importBtn = document.querySelector('[onclick*="importConfig"]') || document.getElementById('importBtn');
+        const copyJsonBtn = document.getElementById('copyJsonBtn');
+        const copyB64Btn = document.getElementById('copyB64Btn');
+        const importBtn = document.getElementById('importBtn');
         if (copyJsonBtn) copyJsonBtn.addEventListener('click', () => copyConfigJson(copyJsonBtn));
         if (copyB64Btn) copyB64Btn.addEventListener('click', () => copyConfigBase64(copyB64Btn));
         if (importBtn) importBtn.addEventListener('click', importConfig);
@@ -977,7 +977,7 @@ function makeConfigureHtml(configParam, baseUrl) {
         document.querySelectorAll('[data-copy-manifest]').forEach(btn => {
           btn.addEventListener('click', () => copyToClipboard(btn.dataset.copyManifest, btn, 'Copy'));
         });
-      });
+      })();
 
       // Make functions globally accessible for any remaining onclick handlers
       window.applyPreset = applyPreset;
