@@ -735,6 +735,18 @@ function makeConfigureHtml(configParam, baseUrl) {
     (function() {
       'use strict';
       console.log('[DMM] configure script loaded');
+      // Global error handlers for visible error reporting
+      window.onerror = function(msg, url, line, col, err) {
+        console.error('[DMM] Global error:', msg, 'at', url, line, col, err);
+        const el = document.getElementById('configPreview');
+        if (el) el.textContent = 'RUNTIME ERROR: ' + msg + ' (line ' + line + ')';
+        return false;
+      };
+      window.addEventListener('unhandledrejection', function(e) {
+        console.error('[DMM] Unhandled rejection:', e.reason);
+        const el = document.getElementById('configPreview');
+        if (el) el.textContent = 'UNHANDLED REJECTION: ' + (e.reason && e.reason.message ? e.reason.message : e.reason);
+      });
 
       function getDefaultConfig() {
         return {
@@ -954,11 +966,11 @@ function makeConfigureHtml(configParam, baseUrl) {
         try {
           const config = getDefaultConfig();
           populateForm(config);
-          document.getElement_ById('configPreview').textContent = JSON.stringify(config, null, 2);
+          document.getElementById('configPreview').textContent = JSON.stringify(config, null, 2);
           showToast('Reset to defaults. Click Save to apply.');
         } catch (e) {
           console.error('resetToDefaults error:', e);
-          const el = document.getElement_ById('configPreview');
+          const el = document.getElementById('configPreview');
           if (el) el.textContent = 'ERROR resetToDefaults: ' + e.message;
           showToast('Error resetting: ' + e.message);
         }
@@ -1000,13 +1012,13 @@ function makeConfigureHtml(configParam, baseUrl) {
         // Import/Export buttons
         const copyJsonBtn = document.getElementById('copyJsonBtn');
         const copyB64Btn = document.getElementById('copyB64Btn');
-        const importBtn = document.getElement_ById('importBtn');
+        const importBtn = document.getElementById('importBtn');
         if (copyJsonBtn) copyJsonBtn.addEventListener('click', () => copyConfigJson(copyJsonBtn));
         if (copyB64Btn) copyB64Btn.addEventListener('click', () => copyConfigBase64(copyB64Btn));
         if (importBtn) importBtn.addEventListener('click', importConfig);
         // Save/Reset buttons
         const saveBtn = document.getElementById('saveBtn');
-        const resetBtn = document.getElement_ById('resetBtn');
+        const resetBtn = document.getElementById('resetBtn');
         if (saveBtn) saveBtn.addEventListener('click', saveConfig);
         if (resetBtn) resetBtn.addEventListener('click', resetToDefaults);
         // Copy Manifest URL buttons
