@@ -730,6 +730,7 @@ function makeConfigureHtml(configParam, baseUrl) {
   <script>
     (function() {
       'use strict';
+      console.log('[DMM] configure script loaded');
 
       function getDefaultConfig() {
         return {
@@ -843,7 +844,12 @@ function makeConfigureHtml(configParam, baseUrl) {
           const config = collectConfig();
           document.getElementById('configPreview').textContent = JSON.stringify(config, null, 2);
           showToast('Preset applied: ' + name + '. Click Save to apply.');
-        } catch (e) { console.error('applyPreset error:', e); showToast('Error applying preset: ' + e.message); }
+        } catch (e) {
+          console.error('applyPreset error:', e);
+          const el = document.getElementById('configPreview');
+          if (el) el.textContent = 'ERROR applyPreset: ' + e.message;
+          showToast('Error applying preset: ' + e.message);
+        }
       }
 
       function importConfig() {
@@ -854,21 +860,36 @@ function makeConfigureHtml(configParam, baseUrl) {
           populateForm(config);
           document.getElementById('configPreview').textContent = JSON.stringify(collectConfig(), null, 2);
           showToast('Config imported. Click Save to apply.');
-        } catch (e) { console.error('importConfig error:', e); showToast('Error importing config: ' + e.message); }
+        } catch (e) {
+          console.error('importConfig error:', e);
+          const el = document.getElementById('configPreview');
+          if (el) el.textContent = 'ERROR importConfig: ' + e.message;
+          showToast('Error importing config: ' + e.message);
+        }
       }
 
       function copyConfigJson(btn) {
         try {
           const text = JSON.stringify(collectConfig(), null, 2);
           copyToClipboard(text, btn, '📋 Copy JSON');
-        } catch (e) { console.error('copyConfigJson error:', e); showToast('Error copying JSON: ' + e.message); }
+        } catch (e) {
+          console.error('copyConfigJson error:', e);
+          const el = document.getElementById('configPreview');
+          if (el) el.textContent = 'ERROR copyConfigJson: ' + e.message;
+          showToast('Error copying JSON: ' + e.message);
+        }
       }
 
       function copyConfigBase64(btn) {
         try {
           const text = encodeConfig(collectConfig());
           copyToClipboard(text, btn, '📋 Copy Base64');
-        } catch (e) { console.error('copyConfigBase64 error:', e); showToast('Error copying Base64: ' + e.message); }
+        } catch (e) {
+          console.error('copyConfigBase64 error:', e);
+          const el = document.getElementById('configPreview');
+          if (el) el.textContent = 'ERROR copyConfigBase64: ' + e.message;
+          showToast('Error copying Base64: ' + e.message);
+        }
       }
 
       function copyToClipboard(text, btn, originalText) {
@@ -908,16 +929,21 @@ function makeConfigureHtml(configParam, baseUrl) {
       function saveConfig() {
         try {
           const config = collectConfig();
+          document.getElementById('configPreview').textContent = JSON.stringify(config, null, 2);
           const encoded = encodeConfig(config);
           const origin = window.location.origin;
           const newManifestUrl = origin + '/' + encoded + '/manifest.json';
           const newConfigureUrl = origin + '/' + encoded + '/configure';
           document.getElementById('manifestUrl').textContent = newManifestUrl;
           document.getElementById('installLink').href = 'stremio://' + newManifestUrl.replace(/^https?:\/\//, '');
-          document.getElementById('configPreview').textContent = JSON.stringify(config, null, 2);
           history.replaceState(null, '', newConfigureUrl);
           showToast('Configuration saved! URL updated.');
-        } catch (e) { console.error('saveConfig error:', e); showToast('Error saving config: ' + e.message); }
+        } catch (e) {
+          console.error('saveConfig error:', e);
+          const el = document.getElementById('configPreview');
+          if (el) el.textContent = 'ERROR saveConfig: ' + e.message;
+          showToast('Error saving config: ' + e.message);
+        }
       }
 
       function resetToDefaults() {
@@ -926,7 +952,12 @@ function makeConfigureHtml(configParam, baseUrl) {
           populateForm(config);
           document.getElementById('configPreview').textContent = JSON.stringify(config, null, 2);
           showToast('Reset to defaults. Click Save to apply.');
-        } catch (e) { console.error('resetToDefaults error:', e); showToast('Error resetting: ' + e.message); }
+        } catch (e) {
+          console.error('resetToDefaults error:', e);
+          const el = document.getElementById('configPreview');
+          if (el) el.textContent = 'ERROR resetToDefaults: ' + e.message;
+          showToast('Error resetting: ' + e.message);
+        }
       }
 
       function populateForm(config) {
@@ -948,6 +979,7 @@ function makeConfigureHtml(configParam, baseUrl) {
       }
 
       function showToast(msg) {
+        console.log('[DMM] toast:', msg);
         const toast = document.createElement('div');
         toast.textContent = msg;
         toast.style.cssText = 'position:fixed;bottom:20px;right:20px;background:#238636;color:#fff;padding:12px 20px;border-radius:6px;z-index:9999;animation:slideIn 0.3s';
