@@ -540,19 +540,19 @@ function makeConfigureHtml(configParam, baseUrl) {
   <h1>🎬 DMM Keyless Configuration</h1>
   <p class="subtitle">Configure your Debrid Media Manager addon for Stremio</p>
 
-  <div class="card">
-    <h2>📋 Generated URLs</h2>
-    <p class="hint">Copy the Manifest URL or click "Install in Stremio" to add directly. The URL is always HTTPS.</p>
-    <div class="url-box">
-      <strong>Manifest URL:</strong><br>
-      <code id="manifestUrl">${fullManifestUrl}</code>
-      <button class="copy-btn" onclick="copyToClipboard('manifestUrl', this)">Copy</button>
+<div class="card">
+      <h2>📋 Generated URLs</h2>
+      <p class="hint">Copy the Manifest URL or click "Install in Stremio" to add directly. The URL is always HTTPS.</p>
+      <div class="url-box">
+        <strong>Manifest URL:</strong><br>
+        <code id="manifestUrl">${fullManifestUrl}</code>
+        <button class="copy-btn" onclick="copyToClipboardText('${fullManifestUrl}', this)">Copy</button>
+      </div>
+      <div class="btn-group">
+        <a class="btn btn-primary" id="installLink" href="${stremioUrl}" target="_blank">📥 Install in Stremio</a>
+        <button class="btn btn-secondary" onclick="copyToClipboardText('${fullManifestUrl}', this)">📋 Copy Manifest URL</button>
+      </div>
     </div>
-    <div class="btn-group">
-      <a class="btn btn-primary" id="installLink" href="${stremioUrl}" target="_blank">📥 Install in Stremio</a>
-      <button class="btn btn-secondary" onclick="copyToClipboard('manifestUrl', this)">📋 Copy Manifest URL</button>
-    </div>
-  </div>
 
   <form id="configForm">
     <div class="card">
@@ -717,7 +717,7 @@ function makeConfigureHtml(configParam, baseUrl) {
         </div>
       </div>
     </div>
-      <button type="submit" class="btn btn-primary">💾 Save & Generate New URL</button>
+      <button type="button" class="btn btn-primary" onclick="saveConfig()">💾 Save & Generate New URL</button>
       <button type="button" class="btn btn-secondary" onclick="resetToDefaults()">🔄 Reset to Defaults</button>
     </div>
   </form>
@@ -855,7 +855,7 @@ function makeConfigureHtml(configParam, baseUrl) {
       navigator.clipboard.writeText(text).then(() => {
         btn.textContent = 'Copied!'; btn.classList.add('copied');
         setTimeout(() => { btn.textContent = '📋 Copy JSON'; btn.classList.remove('copied'); }, 2000);
-      });
+      }).catch(() => fallbackCopy(text, btn));
     }
 
     function copyConfigBase64(btn) {
@@ -863,28 +863,55 @@ function makeConfigureHtml(configParam, baseUrl) {
       navigator.clipboard.writeText(text).then(() => {
         btn.textContent = 'Copied!'; btn.classList.add('copied');
         setTimeout(() => { btn.textContent = '📋 Copy Base64'; btn.classList.remove('copied'); }, 2000);
-      });
+      }).catch(() => fallbackCopy(text, btn));
     }
 
-    document.getElementById('configForm').addEventListener('submit', (e) => {
-      e.preventDefault();
+    function copyToClipboardText(text, btn) {
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(text).then(() => {
+          markCopied(btn);
+        }).catch(() => fallbackCopy(text, btn));
+      } else {
+        fallbackCopy(text, btn);
+      }
+    }
+
+    function fallbackCopy(text, btn) {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      try {
+        document.execCommand('copy');
+        markCopied(btn);
+      } catch {
+        showToast('Copy failed: browser blocked clipboard access');
+        btn.textContent = 'Failed';
+        setTimeout(() => { btn.textContent = btn.dataset.original || 'Copy'; }, 2000);
+      }
+      document.body.removeChild(textarea);
+    }
+
+    function markCopied(btn) {
+      btn.dataset.original = btn.textContent;
+      btn.textContent = 'Copied ✓';
+      btn.classList.add('copied');
+      setTimeout(() => { btn.textContent = btn.dataset.original || 'Copy'; btn.classList.remove('copied'); }, 2000);
+    }
+
+    function saveConfig() {
       const config = collectConfig();
       const encoded = encodeConfig(config);
       const origin = window.location.origin;
-      const newUrl = origin + '/' + encoded + '/manifest.json';
-      document.getElementById('manifestUrl').textContent = newUrl;
-      document.getElementById('installLink').href = 'stremio://' + newUrl.replace(/^https?:\/\//, '');
+      const newManifestUrl = origin + '/' + encoded + '/manifest.json';
+      const newConfigureUrl = origin + '/' + encoded + '/configure';
+      document.getElementById('manifestUrl').textContent = newManifestUrl;
+      document.getElementById('installLink').href = 'stremio://' + newManifestUrl.replace(/^https?:\/\//, '');
       document.getElementById('configPreview').textContent = JSON.stringify(config, null, 2);
-      showToast('Configuration saved! New manifest URL generated above.');
-    });
-
-    function copyToClipboard(elementId, btn) {
-      const text = document.getElementById(elementId).textContent;
-      navigator.clipboard.writeText(text).then(() => {
-        btn.textContent = 'Copied!';
-        btn.classList.add('copied');
-        setTimeout(() => { btn.textContent = 'Copy'; btn.classList.remove('copied'); }, 2000);
-      });
+      history.replaceState(null, '', newConfigureUrl);
+      showToast('Configuration saved! URL updated.');
     }
 
     function resetToDefaults() {
@@ -921,7 +948,7 @@ function makeConfigureHtml(configParam, baseUrl) {
     }
 
     const style = document.createElement('style');
-    style.textContent = '@keyframes slideIn{from{transform:translateX(100%);opacity:0}to{transform:translateX(0);opacity:1}}@keyframes slideOut{from{transform:translateX(0);opacity:1}to{transform:translateX(100%);opacity:0}}';
+    style.textContent = '@keyframes slideIn{from{transform:translateX(100%);opacity:0}to{transform:translateX(0);opacity:1}}@keyframes slideOut{from{transform:translateX(0);opacity:1}to{transform:translateX(100%);opacity:0}} .copied{background:#238636!important;border-color:#238636!important;color:#fff!important}';
     document.head.appendChild(style);
   </script>
 </body>
