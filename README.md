@@ -18,6 +18,7 @@ This addon replicates the "keyless" approach from the TorrentRSS Android app:
 - ✅ **Real Debrid playback resolution** - cached streams play through a server-side `/play` redirect that resolves a direct provider URL (Real-Debrid, AllDebrid, TorBox, Premiumize, Debrid-Link, Offcloud); uncached streams fall back to `infoHash` + `fileIdx` (P2P)
 - ✅ **Readable emoji lines** - `name` shows badge, resolution and source; `title` shows codec/HDR/size/seeders, audio/subs, then pack/filename/provider
 - ✅ **Rich metadata display** - resolution, source, codec, HDR/DV, audio format, audio languages, subtitles, size, duration, pack/multi-file
+- ✅ **Broad subtitle detection** - recognises `sub`/`subs`, `subbed`, `softsub`, `hardsub`, `ESub`, `VOSTFR`, `MULTI`, language-suffixed tags (`SUBPL`, `FRsub`) and bracketed language lists (`[Rus Eng]`)
 - ✅ **Multi-debrid cache badges** - `⚡ RD+`, `☁️ AD+`, `📦 TB+`, `💠 PM+`, `🔗 DL+`, `🌥️ OC+` per stream when API keys are configured
 - ✅ **Generic cache indicator** - shows `✅` from the free addons when no key is set
 - ✅ **Merged results** - combines Torrentio + Peerflix, deduplicates by infoHash
@@ -122,6 +123,14 @@ Each stream includes:
   ```
 - `url` **or** `infoHash` + `fileIdx`: a `/play/...` resolution URL for confirmed cached streams, otherwise the torrent hash and file index (Torrentio-style) for P2P playback
 - `behaviorHints`: `bingeGroup`, `filename`, `notWebReady=true`
+
+## Testing
+
+```bash
+npm test
+```
+
+Unit tests cover subtitle detection, size parsing/formatting (decimal `GB` vs binary `GiB`, `,`/`.` separators) and the sorting modes (including numeric byte comparison).
 
 ## Deployment
 

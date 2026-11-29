@@ -132,25 +132,69 @@ function buildStreamUrl(addonBaseUrl, imdbId, type, season, episode) {
   return `${addonBaseUrl.replace(/\/$/, '')}/realdebrid=real-debrid-key/stream/${kind}/${id}.json`;
 }
 
+function normalizeNumber(raw) {
+  let text = String(raw == null ? '' : raw).trim();
+  if (!text) return NaN;
+
+  const hasComma = text.includes(',');
+  const hasDot = text.includes('.');
+  if (hasComma && hasDot) {
+    // The last separator is the decimal one; the other is a thousands separator.
+    if (text.lastIndexOf(',') > text.lastIndexOf('.')) {
+      text = text.replace(/\./g, '').replace(',', '.');
+    } else {
+      text = text.replace(/,/g, '');
+    }
+  } else if (hasComma) {
+    const parts = text.split(',');
+    if (parts.length === 2 && parts[0] === '0') {
+      text = `${parts[0]}.${parts[1]}`;
+    } else if (parts.length === 2 && parts[1].length <= 2) {
+      text = `${parts[0]}.${parts[1]}`;
+    } else if (parts.length === 2 && parts[1].length === 3 && parts[0] !== '0' && parts[0].length <= 3) {
+      text = parts.join('');
+    } else {
+      text = text.replace(/,/g, '');
+    }
+  } else if (hasDot) {
+    const parts = text.split('.');
+    // Multiple dots can only be thousands grouping ("1.234.567").
+    if (parts.length > 2) text = parts.join('');
+  }
+
+  return parseFloat(text);
+}
+
+const SI_MULTIPLIERS = { B: 1, KB: 1e3, MB: 1e6, GB: 1e9, TB: 1e12 };
+const BINARY_MULTIPLIERS = { KIB: 1024, MIB: 1024 ** 2, GIB: 1024 ** 3, TIB: 1024 ** 4 };
+
 function parseSize(sizeText) {
   if (!sizeText) return 0;
-  const match = sizeText.match(/([\d.,]+)\s*([KMGT]i?B)/i);
+  const match = String(sizeText).match(/([\d.,]+)\s*([KMGT]i?B)/i);
   if (!match) return 0;
-  const value = parseFloat(match[1].replace(',', '.'));
+  const value = normalizeNumber(match[1]);
+  if (!Number.isFinite(value) || value <= 0) return 0;
   const unit = match[2].toUpperCase();
-  const multipliers = { B: 1, KB: 1e3, KIB: 1024, MB: 1e6, MIB: 1024**2, GB: 1e9, GIB: 1024**3, TB: 1e12, TIB: 1024**4 };
-  return Math.floor(value * (multipliers[unit] || 1));
+  const factor = BINARY_MULTIPLIERS[unit] || SI_MULTIPLIERS[unit] || 1;
+  return Math.floor(value * factor);
 }
 
 function formatSize(bytes) {
-  if (!bytes) return '0 B';
+  let amount = Number(bytes);
+  if (!Number.isFinite(amount) || amount <= 0) return '0 B';
+
+  // Keep "GB" consistent with the decimal sizes shown by DMM/Torrentio
+  // (61.44 GB stays 61.44 GB instead of becoming 57.2 GiB).
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   let i = 0;
-  while (bytes >= 1024 && i < units.length - 1) {
-    bytes /= 1024;
+  while (amount >= 1000 && i < units.length - 1) {
+    amount /= 1000;
     i++;
   }
-  return `${bytes.toFixed(1)} ${units[i]}`;
+
+  let text = amount.toFixed(2);
+  if (text.includes('.')) text = text.replace(/0+$/, '').replace(/\.$/, '');
+  return `${text} ${units[i]}`;
 }
 
 function parseStreams(body, source, fallbackTitle, rdSelected, cachedOnly, seasonOnly) {

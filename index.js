@@ -12,6 +12,8 @@ import {
 } from './dmm-keyless.js';
 import { DEBRID_SERVICES, checkCacheForHashes } from './debrid.js';
 import { resolveDebridStream, supportsResolve } from './resolve.js';
+import { detectLanguages, detectSubtitles } from './metadata.js';
+import { sortItems as sortByMode } from './sorting.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -203,82 +205,6 @@ function extractMeta(text) {
   return { resolution, sourceQuality, codec };
 }
 
-const LANGUAGE_PATTERNS = [
-  ['MULTI', /\bMULTI(?:LINGUAL)?\b/i],
-  ['FR', /\b(?:TRUEFRENCH|VFF|VFQ|VOSTFR|FRENCH|FRAN[CÇ]AIS)\b/i],
-  ['EN', /\b(?:ENGLISH|ENG|INGL[EÉ]S)\b/i],
-  ['ESP', /\b(?:SPANISH|ESPA[NÑ]OL|CASTELLANO|LATINO|LAT)\b/i],
-  ['RUS', /\b(?:RUSSIAN|RUSO|RUS)\b/i],
-  ['DE', /\b(?:GERMAN|DEUTSCH)\b/i],
-  ['IT', /\b(?:ITALIAN|ITALIANO)\b/i],
-  ['PT', /\b(?:PORTUGUESE|PORTUGU[EÊ]S|DUBLADO)\b/i],
-  ['PL', /\b(?:POLISH|PLDUB)\b/i],
-  ['CZ', /\b(?:CZECH|CESKY)\b/i],
-  ['HIN', /\bHINDI\b/i],
-  ['TAM', /\bTAMIL\b/i],
-  ['TEL', /\bTELUGU\b/i],
-  ['KOR', /\bKOREAN\b/i],
-  ['JPN', /\bJAPANESE\b/i],
-  ['CHI', /\b(?:CHINESE|MANDARIN|CANTONESE)\b/i],
-  ['AR', /\bARABIC\b/i],
-  ['TR', /\bTURKISH\b/i],
-  ['NL', /\b(?:DUTCH|FLEMISH)\b/i],
-  ['SWE', /\bSWEDISH\b/i],
-  ['NOR', /\bNORWEGIAN\b/i],
-  ['DAN', /\bDANISH\b/i],
-  ['FIN', /\bFINNISH\b/i],
-  ['UKR', /\bUKRAINIAN\b/i],
-  ['HEB', /\bHEBREW\b/i],
-  ['GRE', /\bGREEK\b/i],
-  ['HUN', /\bHUNGARIAN\b/i],
-  ['RO', /\bROMANIAN\b/i]
-];
-
-const TWO_LETTER_LANG = /(?:^|[^A-Za-z0-9])(EN|FR|ES|DE|IT|PT|RU|PL|CZ|NL|SE|NO|DK|FI|UK|HU|RO|TR|AR|HI|TA|TE|KO|JA|ZH)(?=[^A-Za-z0-9]|$)/g;
-const TWO_LETTER_MAP = {
-  EN: 'EN', FR: 'FR', ES: 'ESP', DE: 'DE', IT: 'IT', PT: 'PT', RU: 'RUS', PL: 'PL', CZ: 'CZ',
-  NL: 'NL', SE: 'SWE', NO: 'NOR', DK: 'DAN', FI: 'FIN', UK: 'UKR', HU: 'HUN', RO: 'RO',
-  TR: 'TR', AR: 'AR', HI: 'HIN', TA: 'TAM', TE: 'TEL', KO: 'KOR', JA: 'JPN', ZH: 'CHI'
-};
-
-function detectLanguages(text) {
-  const source = text || '';
-  const found = [];
-  const add = (code) => {
-    if (code && !found.includes(code)) found.push(code);
-  };
-
-  for (const [code, regex] of LANGUAGE_PATTERNS) {
-    if (regex.test(source)) add(code);
-  }
-
-  TWO_LETTER_LANG.lastIndex = 0;
-  let match;
-  while ((match = TWO_LETTER_LANG.exec(source)) !== null) {
-    add(TWO_LETTER_MAP[match[1]] || match[1]);
-    if (match.index === TWO_LETTER_LANG.lastIndex) TWO_LETTER_LANG.lastIndex++;
-  }
-
-  if (found.includes('MULTI')) {
-    return ['MULTI', ...found.filter((code) => code !== 'MULTI').slice(0, 4)];
-  }
-  return found.slice(0, 5);
-}
-
-function detectSubtitles(text) {
-  const source = text || '';
-  const present = /\bSUBS?\b|\bSUBTITLES?\b|VOSTFR|\bMST\b/i.test(source);
-  const languages = [];
-  const paren = source.match(/(?:SUBS?|SUBTITLES?)\s*[\(\[]([^\)\]]+)[\)\]]/i);
-  if (paren) {
-    for (const code of detectLanguages(paren[1])) {
-      if (!languages.includes(code)) languages.push(code);
-    }
-  }
-  if (/VOSTFR/i.test(source) && !languages.includes('FR')) languages.push('FR');
-  return { present: present || languages.length > 0, languages: languages.slice(0, 5) };
-}
-
 function detectHdr(upper) {
   const tags = [];
   if (/\bDOLBY[ .]?VISION\b|\bDOVI\b|\bDV\b/.test(upper)) tags.push('DV');
@@ -402,27 +328,10 @@ function passesFilters(item, config, excludeRegexes, languageRegexes) {
 }
 
 function sortItems(items, config) {
-  const mode = config.sorting.mode;
-  const cached = (item) => (isCached(item, config) ? 1 : 0);
-  const rank = (item) => resolutionRank(extractMeta(item.searchText || item.title || '').resolution) || 0;
-
-  return [...items].sort((a, b) => {
-    switch (mode) {
-      case 'cache-resolution':
-        return cached(b) - cached(a) || rank(b) - rank(a) || b.seeders - a.seeders || b.sizeBytes - a.sizeBytes;
-      case 'cache-seeders':
-        return cached(b) - cached(a) || b.seeders - a.seeders || b.sizeBytes - a.sizeBytes;
-      case 'cache-size':
-        return cached(b) - cached(a) || b.sizeBytes - a.sizeBytes || b.seeders - a.seeders;
-      case 'resolution-cache':
-        return rank(b) - rank(a) || cached(b) - cached(a) || b.seeders - a.seeders || b.sizeBytes - a.sizeBytes;
-      case 'seeders':
-        return b.seeders - a.seeders || b.sizeBytes - a.sizeBytes;
-      case 'size':
-        return b.sizeBytes - a.sizeBytes || b.seeders - a.seeders;
-      default:
-        return cached(b) - cached(a) || b.seeders - a.seeders;
-    }
+  return sortByMode(items, {
+    mode: config.sorting.mode,
+    cached: (item) => isCached(item, config),
+    rank: (item) => resolutionRank(extractMeta(item.searchText || item.title || '').resolution) || 0
   });
 }
 
