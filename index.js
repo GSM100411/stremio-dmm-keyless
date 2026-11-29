@@ -546,11 +546,11 @@ function makeConfigureHtml(configParam, baseUrl) {
       <div class="url-box">
         <strong>Manifest URL:</strong><br>
         <code id="manifestUrl">${fullManifestUrl}</code>
-        <button class="copy-btn" onclick="copyToClipboardText('${fullManifestUrl}', this)">Copy</button>
+        <button class="copy-btn" data-copy-manifest="${fullManifestUrl}">Copy</button>
       </div>
       <div class="btn-group">
         <a class="btn btn-primary" id="installLink" href="${stremioUrl}" target="_blank">📥 Install in Stremio</a>
-        <button class="btn btn-secondary" onclick="copyToClipboardText('${fullManifestUrl}', this)">📋 Copy Manifest URL</button>
+        <button class="btn btn-secondary" data-copy-manifest="${fullManifestUrl}">📋 Copy Manifest URL</button>
       </div>
     </div>
 
@@ -605,9 +605,9 @@ function makeConfigureHtml(configParam, baseUrl) {
       <h2>⚡ Presets</h2>
       <p class="hint">Apply a preset, then Save & Generate New URL.</p>
       <div class="btn-group">
-        <button type="button" class="btn btn-secondary" onclick="applyPreset('uhd')">🎬 4K / HDR</button>
-        <button type="button" class="btn btn-secondary" onclick="applyPreset('cache')">⚡ Débrid Cache Only</button>
-        <button type="button" class="btn btn-secondary" onclick="applyPreset('balanced')">⚖️ Équilibré</button>
+        <button type="button" class="btn btn-secondary" data-preset="uhd">🎬 4K / HDR</button>
+        <button type="button" class="btn btn-secondary" data-preset="cache">⚡ Débrid Cache Only</button>
+        <button type="button" class="btn btn-secondary" data-preset="balanced">⚖️ Équilibré</button>
       </div>
     </div>
 
@@ -706,19 +706,19 @@ function makeConfigureHtml(configParam, baseUrl) {
     <div class="card">
       <h2>📤 Import / Export</h2>
       <div class="btn-group" style="margin-bottom: 12px;">
-        <button type="button" class="btn btn-secondary" onclick="copyConfigJson(this)">📋 Copy JSON</button>
-        <button type="button" class="btn btn-secondary" onclick="copyConfigBase64(this)">📋 Copy Base64</button>
+        <button type="button" class="btn btn-secondary" id="copyJsonBtn">📋 Copy JSON</button>
+        <button type="button" class="btn btn-secondary" id="copyB64Btn">📋 Copy Base64</button>
       </div>
       <div class="section">
         <label for="configImport">Import JSON or Base64</label>
         <textarea id="configImport" rows="4" placeholder="Paste JSON or Base64URL config here..."></textarea>
         <div class="btn-group">
-          <button type="button" class="btn btn-secondary" onclick="importConfig()">📥 Import</button>
+          <button type="button" class="btn btn-secondary" id="importBtn">📥 Import</button>
         </div>
       </div>
     </div>
-      <button type="button" class="btn btn-primary" onclick="saveConfig()">💾 Save & Generate New URL</button>
-      <button type="button" class="btn btn-secondary" onclick="resetToDefaults()">🔄 Reset to Defaults</button>
+      <button type="button" class="btn btn-primary" id="saveBtn">💾 Save & Generate New URL</button>
+      <button type="button" class="btn btn-secondary" id="resetBtn">🔄 Reset to Defaults</button>
     </div>
   </form>
 
@@ -728,228 +728,269 @@ function makeConfigureHtml(configParam, baseUrl) {
   </div>
 
   <script>
-    function getDefaultConfig() {
-      return {
-        display: {
-          showResolution: true, showSourceQuality: true, showCodec: true, showSize: true,
-          showSeeders: true, showFilename: true, showCacheIndicator: true, showUncachedIndicator: false,
-          showAudioLanguages: true, showSubtitles: true, showHdr: true, showAudioFormat: true,
-          showDuration: true, showPackInfo: true
-        },
-        sorting: { mode: 'cache-seeders', limit: 100 },
-        debrid: {
-          hideUncached: false, prioritizeCached: true,
-          services: {
-            realdebrid: { enabled: true, apiKey: '' },
-            alldebrid: { enabled: false, apiKey: '' },
-            torbox: { enabled: false, apiKey: '' },
-            premiumize: { enabled: false, apiKey: '' },
-            debridlink: { enabled: false, apiKey: '' },
-            offcloud: { enabled: false, apiKey: '' },
-            highway: { enabled: false, apiKey: '' }
+    (function() {
+      'use strict';
+
+      function getDefaultConfig() {
+        return {
+          display: {
+            showResolution: true, showSourceQuality: true, showCodec: true, showSize: true,
+            showSeeders: true, showFilename: true, showCacheIndicator: true, showUncachedIndicator: false,
+            showAudioLanguages: true, showSubtitles: true, showHdr: true, showAudioFormat: true,
+            showDuration: true, showPackInfo: true
+          },
+          sorting: { mode: 'cache-seeders', limit: 100 },
+          debrid: {
+            hideUncached: false, prioritizeCached: true,
+            services: {
+              realdebrid: { enabled: true, apiKey: '' },
+              alldebrid: { enabled: false, apiKey: '' },
+              torbox: { enabled: false, apiKey: '' },
+              premiumize: { enabled: false, apiKey: '' },
+              debridlink: { enabled: false, apiKey: '' },
+              offcloud: { enabled: false, apiKey: '' },
+              highway: { enabled: false, apiKey: '' }
+            }
+          },
+          filters: {
+            minResolution: '', maxResolution: '', excludeKeywords: '3D', languageExclude: '',
+            audioLanguageInclude: '', audioLanguageExclude: '',
+            subtitleLanguageInclude: '', subtitleLanguageExclude: '',
+            only4k: false, only1080p: false, remuxOnly: false, hdrOnly: false,
+            excludeCam: true, timeoutMs: 7000
           }
+        };
+      }
+
+      const PRESETS = {
+        uhd: {
+          'sorting.mode': 'cache-resolution-size',
+          'filters.only4k': true,
+          'filters.hdrOnly': true,
+          'debrid.hideUncached': false
         },
-        filters: {
-          minResolution: '', maxResolution: '', excludeKeywords: '3D', languageExclude: '',
-          audioLanguageInclude: '', audioLanguageExclude: '',
-          subtitleLanguageInclude: '', subtitleLanguageExclude: '',
-          only4k: false, only1080p: false, remuxOnly: false, hdrOnly: false,
-          excludeCam: true, timeoutMs: 7000
+        cache: {
+          'sorting.mode': 'cache-resolution-size',
+          'debrid.hideUncached': true
+        },
+        balanced: {
+          'sorting.mode': 'cache-seeders',
+          'debrid.hideUncached': false,
+          'filters.only4k': false,
+          'filters.hdrOnly': false,
+          'filters.remuxOnly': false,
+          'filters.excludeCam': true
         }
       };
-    }
 
-    const PRESETS = {
-      uhd: {
-        'sorting.mode': 'cache-resolution-size',
-        'filters.only4k': true,
-        'filters.hdrOnly': true,
-        'debrid.hideUncached': false
-      },
-      cache: {
-        'sorting.mode': 'cache-resolution-size',
-        'debrid.hideUncached': true
-      },
-      balanced: {
-        'sorting.mode': 'cache-seeders',
-        'debrid.hideUncached': false,
-        'filters.only4k': false,
-        'filters.hdrOnly': false,
-        'filters.remuxOnly': false,
-        'filters.excludeCam': true
-      }
-    };
-
-    function setNested(obj, path, value) {
-      const keys = path.split('.');
-      let current = obj;
-      for (let i = 0; i < keys.length - 1; i++) {
-        if (!current[keys[i]] || typeof current[keys[i]] !== 'object') current[keys[i]] = {};
-        current = current[keys[i]];
-      }
-      current[keys[keys.length - 1]] = value;
-    }
-
-    function collectConfig() {
-      const form = document.getElementById('configForm');
-      const config = getDefaultConfig();
-      for (const el of form.querySelectorAll('[name]')) {
-        let value;
-        if (el.type === 'checkbox') value = el.checked;
-        else if (el.type === 'number') value = el.value === '' ? null : Number(el.value);
-        else value = el.value.trim();
-        setNested(config, el.name, value);
-      }
-      if (config.sorting.limit == null || Number.isNaN(config.sorting.limit) || config.sorting.limit <= 0) config.sorting.limit = 0;
-      if (config.filters.timeoutMs == null || Number.isNaN(config.filters.timeoutMs) || config.filters.timeoutMs <= 0) config.filters.timeoutMs = 7000;
-      return config;
-    }
-
-    function encodeConfig(config) {
-      const json = JSON.stringify(config);
-      const b64 = btoa(unescape(encodeURIComponent(json)));
-      return b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-    }
-
-    function decodeImport(text) {
-      const trimmed = text.trim();
-      if (!trimmed) return null;
-      if (trimmed.startsWith('{')) {
-        try { return JSON.parse(trimmed); } catch { return null; }
-      }
-      try {
-        let b64 = trimmed.replace(/-/g, '+').replace(/_/g, '/');
-        while (b64.length % 4) b64 += '=';
-        const json = decodeURIComponent(escape(atob(b64)));
-        return JSON.parse(json);
-      } catch { return null; }
-    }
-
-    function setField(name, value) {
-      const form = document.getElementById('configForm');
-      const el = form.elements.namedItem(name);
-      if (!el) return;
-      if (el.type === 'checkbox') el.checked = !!value;
-      else el.value = value == null ? '' : value;
-    }
-
-    function applyPreset(name) {
-      const preset = PRESETS[name]; if (!preset) return;
-      for (const [k, v] of Object.entries(preset)) setField(k, v);
-      const config = collectConfig();
-      document.getElementById('configPreview').textContent = JSON.stringify(config, null, 2);
-      showToast('Preset applied: ' + name + '. Click Save to apply.');
-    }
-
-    function importConfig() {
-      const text = document.getElementById('configImport').value;
-      const config = decodeImport(text);
-      if (!config) { showToast('Invalid config (JSON or Base64 expected).'); return; }
-      populateForm(config);
-      document.getElementById('configPreview').textContent = JSON.stringify(collectConfig(), null, 2);
-      showToast('Config imported. Click Save to apply.');
-    }
-
-    function copyConfigJson(btn) {
-      const text = JSON.stringify(collectConfig(), null, 2);
-      navigator.clipboard.writeText(text).then(() => {
-        btn.textContent = 'Copied!'; btn.classList.add('copied');
-        setTimeout(() => { btn.textContent = '📋 Copy JSON'; btn.classList.remove('copied'); }, 2000);
-      }).catch(() => fallbackCopy(text, btn));
-    }
-
-    function copyConfigBase64(btn) {
-      const text = encodeConfig(collectConfig());
-      navigator.clipboard.writeText(text).then(() => {
-        btn.textContent = 'Copied!'; btn.classList.add('copied');
-        setTimeout(() => { btn.textContent = '📋 Copy Base64'; btn.classList.remove('copied'); }, 2000);
-      }).catch(() => fallbackCopy(text, btn));
-    }
-
-    function copyToClipboardText(text, btn) {
-      if (navigator.clipboard && window.isSecureContext) {
-        navigator.clipboard.writeText(text).then(() => {
-          markCopied(btn);
-        }).catch(() => fallbackCopy(text, btn));
-      } else {
-        fallbackCopy(text, btn);
-      }
-    }
-
-    function fallbackCopy(text, btn) {
-      const textarea = document.createElement('textarea');
-      textarea.value = text;
-      textarea.style.position = 'fixed';
-      textarea.style.opacity = '0';
-      document.body.appendChild(textarea);
-      textarea.select();
-      try {
-        document.execCommand('copy');
-        markCopied(btn);
-      } catch {
-        showToast('Copy failed: browser blocked clipboard access');
-        btn.textContent = 'Failed';
-        setTimeout(() => { btn.textContent = btn.dataset.original || 'Copy'; }, 2000);
-      }
-      document.body.removeChild(textarea);
-    }
-
-    function markCopied(btn) {
-      btn.dataset.original = btn.textContent;
-      btn.textContent = 'Copied ✓';
-      btn.classList.add('copied');
-      setTimeout(() => { btn.textContent = btn.dataset.original || 'Copy'; btn.classList.remove('copied'); }, 2000);
-    }
-
-    function saveConfig() {
-      const config = collectConfig();
-      const encoded = encodeConfig(config);
-      const origin = window.location.origin;
-      const newManifestUrl = origin + '/' + encoded + '/manifest.json';
-      const newConfigureUrl = origin + '/' + encoded + '/configure';
-      document.getElementById('manifestUrl').textContent = newManifestUrl;
-      document.getElementById('installLink').href = 'stremio://' + newManifestUrl.replace(/^https?:\/\//, '');
-      document.getElementById('configPreview').textContent = JSON.stringify(config, null, 2);
-      history.replaceState(null, '', newConfigureUrl);
-      showToast('Configuration saved! URL updated.');
-    }
-
-    function resetToDefaults() {
-      const config = getDefaultConfig();
-      populateForm(config);
-      document.getElementById('configPreview').textContent = JSON.stringify(config, null, 2);
-      showToast('Reset to defaults. Click Save to apply.');
-    }
-
-    function populateForm(config) {
-      const form = document.getElementById('configForm');
-      const walk = (obj, prefix) => {
-        for (const [key, value] of Object.entries(obj)) {
-          const path = prefix ? prefix + '.' + key : key;
-          if (value && typeof value === 'object' && !Array.isArray(value)) {
-            walk(value, path);
-          } else {
-            const el = form.elements.namedItem(path);
-            if (!el) continue;
-            if (el.type === 'checkbox') el.checked = !!value;
-            else el.value = value == null ? '' : value;
-          }
+      function setNested(obj, path, value) {
+        const keys = path.split('.');
+        let current = obj;
+        for (let i = 0; i < keys.length - 1; i++) {
+          if (!current[keys[i]] || typeof current[keys[i]] !== 'object') current[keys[i]] = {};
+          current = current[keys[i]];
         }
-      };
-      walk(config, '');
-    }
+        current[keys[keys.length - 1]] = value;
+      }
 
-    function showToast(msg) {
-      const toast = document.createElement('div');
-      toast.textContent = msg;
-      toast.style.cssText = 'position:fixed;bottom:20px;right:20px;background:#238636;color:#fff;padding:12px 20px;border-radius:6px;z-index:9999;animation:slideIn 0.3s';
-      document.body.appendChild(toast);
-      setTimeout(() => { toast.style.animation = 'slideOut 0.3s'; setTimeout(() => toast.remove(), 300); }, 3000);
-    }
+      function collectConfig() {
+        const form = document.getElementById('configForm');
+        const config = getDefaultConfig();
+        for (const el of form.querySelectorAll('[name]')) {
+          let value;
+          if (el.type === 'checkbox') value = el.checked;
+          else if (el.type === 'number') value = el.value === '' ? null : Number(el.value);
+          else value = el.value.trim();
+          setNested(config, el.name, value);
+        }
+        if (config.sorting.limit == null || Number.isNaN(config.sorting.limit) || config.sorting.limit <= 0) config.sorting.limit = 0;
+        if (config.filters.timeoutMs == null || Number.isNaN(config.filters.timeoutMs) || config.filters.timeoutMs <= 0) config.filters.timeoutMs = 7000;
+        return config;
+      }
 
-    const style = document.createElement('style');
-    style.textContent = '@keyframes slideIn{from{transform:translateX(100%);opacity:0}to{transform:translateX(0);opacity:1}}@keyframes slideOut{from{transform:translateX(0);opacity:1}to{transform:translateX(100%);opacity:0}} .copied{background:#238636!important;border-color:#238636!important;color:#fff!important}';
-    document.head.appendChild(style);
+      function encodeConfig(config) {
+        const json = JSON.stringify(config);
+        const b64 = btoa(unescape(encodeURIComponent(json)));
+        return b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      }
+
+      function decodeImport(text) {
+        const trimmed = text.trim();
+        if (!trimmed) return null;
+        if (trimmed.startsWith('{')) {
+          try { return JSON.parse(trimmed); } catch { return null; }
+        }
+        try {
+          let b64 = trimmed.replace(/-/g, '+').replace(/_/g, '/');
+          while (b64.length % 4) b64 += '=';
+          const json = decodeURIComponent(escape(atob(b64)));
+          return JSON.parse(json);
+        } catch { return null; }
+      }
+
+      function setField(name, value) {
+        const form = document.getElementById('configForm');
+        const el = form.elements.namedItem(name);
+        if (!el) return;
+        if (el.type === 'checkbox') el.checked = !!value;
+        else el.value = value == null ? '' : value;
+      }
+
+      function applyPreset(name) {
+        try {
+          const preset = PRESETS[name]; if (!preset) return;
+          for (const [k, v] of Object.entries(preset)) setField(k, v);
+          const config = collectConfig();
+          document.getElementById('configPreview').textContent = JSON.stringify(config, null, 2);
+          showToast('Preset applied: ' + name + '. Click Save to apply.');
+        } catch (e) { console.error('applyPreset error:', e); showToast('Error applying preset: ' + e.message); }
+      }
+
+      function importConfig() {
+        try {
+          const text = document.getElementById('configImport').value;
+          const config = decodeImport(text);
+          if (!config) { showToast('Invalid config (JSON or Base64 expected).'); return; }
+          populateForm(config);
+          document.getElementById('configPreview').textContent = JSON.stringify(collectConfig(), null, 2);
+          showToast('Config imported. Click Save to apply.');
+        } catch (e) { console.error('importConfig error:', e); showToast('Error importing config: ' + e.message); }
+      }
+
+      function copyConfigJson(btn) {
+        try {
+          const text = JSON.stringify(collectConfig(), null, 2);
+          copyToClipboard(text, btn, '📋 Copy JSON');
+        } catch (e) { console.error('copyConfigJson error:', e); showToast('Error copying JSON: ' + e.message); }
+      }
+
+      function copyConfigBase64(btn) {
+        try {
+          const text = encodeConfig(collectConfig());
+          copyToClipboard(text, btn, '📋 Copy Base64');
+        } catch (e) { console.error('copyConfigBase64 error:', e); showToast('Error copying Base64: ' + e.message); }
+      }
+
+      function copyToClipboard(text, btn, originalText) {
+        if (navigator.clipboard && window.isSecureContext) {
+          navigator.clipboard.writeText(text).then(() => markCopied(btn, originalText))
+            .catch(() => fallbackCopy(text, btn, originalText));
+        } else {
+          fallbackCopy(text, btn, originalText);
+        }
+      }
+
+      function fallbackCopy(text, btn, originalText) {
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        try {
+          document.execCommand('copy');
+          markCopied(btn, originalText);
+        } catch {
+          showToast('Copy failed: browser blocked clipboard access');
+          btn.textContent = 'Failed';
+          setTimeout(() => { btn.textContent = originalText; }, 2000);
+        }
+        document.body.removeChild(textarea);
+      }
+
+      function markCopied(btn, originalText) {
+        btn.dataset.original = originalText;
+        btn.textContent = 'Copied ✓';
+        btn.classList.add('copied');
+        setTimeout(() => { btn.textContent = btn.dataset.original || originalText; btn.classList.remove('copied'); }, 2000);
+      }
+
+      function saveConfig() {
+        try {
+          const config = collectConfig();
+          const encoded = encodeConfig(config);
+          const origin = window.location.origin;
+          const newManifestUrl = origin + '/' + encoded + '/manifest.json';
+          const newConfigureUrl = origin + '/' + encoded + '/configure';
+          document.getElementById('manifestUrl').textContent = newManifestUrl;
+          document.getElementById('installLink').href = 'stremio://' + newManifestUrl.replace(/^https?:\/\//, '');
+          document.getElementById('configPreview').textContent = JSON.stringify(config, null, 2);
+          history.replaceState(null, '', newConfigureUrl);
+          showToast('Configuration saved! URL updated.');
+        } catch (e) { console.error('saveConfig error:', e); showToast('Error saving config: ' + e.message); }
+      }
+
+      function resetToDefaults() {
+        try {
+          const config = getDefaultConfig();
+          populateForm(config);
+          document.getElementById('configPreview').textContent = JSON.stringify(config, null, 2);
+          showToast('Reset to defaults. Click Save to apply.');
+        } catch (e) { console.error('resetToDefaults error:', e); showToast('Error resetting: ' + e.message); }
+      }
+
+      function populateForm(config) {
+        const form = document.getElementById('configForm');
+        const walk = (obj, prefix) => {
+          for (const [key, value] of Object.entries(obj)) {
+            const path = prefix ? prefix + '.' + key : key;
+            if (value && typeof value === 'object' && !Array.isArray(value)) {
+              walk(value, path);
+            } else {
+              const el = form.elements.namedItem(path);
+              if (!el) continue;
+              if (el.type === 'checkbox') el.checked = !!value;
+              else el.value = value == null ? '' : value;
+            }
+          }
+        };
+        walk(config, '');
+      }
+
+      function showToast(msg) {
+        const toast = document.createElement('div');
+        toast.textContent = msg;
+        toast.style.cssText = 'position:fixed;bottom:20px;right:20px;background:#238636;color:#fff;padding:12px 20px;border-radius:6px;z-index:9999;animation:slideIn 0.3s';
+        document.body.appendChild(toast);
+        setTimeout(() => { toast.style.animation = 'slideOut 0.3s'; setTimeout(() => toast.remove(), 300); }, 3000);
+      }
+
+      // Attach event listeners after DOM is ready
+      document.addEventListener('DOMContentLoaded', () => {
+        // Preset buttons
+        document.querySelectorAll('[data-preset]').forEach(btn => {
+          btn.addEventListener('click', () => applyPreset(btn.dataset.preset));
+        });
+        // Import/Export buttons
+        const copyJsonBtn = document.querySelector('[onclick*="copyConfigJson"]') || document.getElementById('copyJsonBtn');
+        const copyB64Btn = document.querySelector('[onclick*="copyConfigBase64"]') || document.getElementById('copyB64Btn');
+        const importBtn = document.querySelector('[onclick*="importConfig"]') || document.getElementById('importBtn');
+        if (copyJsonBtn) copyJsonBtn.addEventListener('click', () => copyConfigJson(copyJsonBtn));
+        if (copyB64Btn) copyB64Btn.addEventListener('click', () => copyConfigBase64(copyB64Btn));
+        if (importBtn) importBtn.addEventListener('click', importConfig);
+        // Save/Reset buttons
+        const saveBtn = document.getElementById('saveBtn');
+        const resetBtn = document.getElementById('resetBtn');
+        if (saveBtn) saveBtn.addEventListener('click', saveConfig);
+        if (resetBtn) resetBtn.addEventListener('click', resetToDefaults);
+        // Copy Manifest URL buttons
+        document.querySelectorAll('[data-copy-manifest]').forEach(btn => {
+          btn.addEventListener('click', () => copyToClipboard(btn.dataset.copyManifest, btn, 'Copy'));
+        });
+      });
+
+      // Make functions globally accessible for any remaining onclick handlers
+      window.applyPreset = applyPreset;
+      window.importConfig = importConfig;
+      window.copyConfigJson = copyConfigJson;
+      window.copyConfigBase64 = copyConfigBase64;
+      window.saveConfig = saveConfig;
+      window.resetToDefaults = resetToDefaults;
+
+      const style = document.createElement('style');
+      style.textContent = '@keyframes slideIn{from{transform:translateX(100%);opacity:0}to{transform:translateX(0);opacity:1}}@keyframes slideOut{from{transform:translateX(0);opacity:1}to{transform:translateX(100%);opacity:0}} .copied{background:#238636!important;border-color:#238636!important;color:#fff!important}';
+      document.head.appendChild(style);
+    })();
   </script>
 </body>
 </html>`;
