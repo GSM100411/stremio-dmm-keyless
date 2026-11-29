@@ -1,462 +1,3 @@
-import express from 'express';
-import cors from 'cors';
-import fetch from 'node-fetch';
-import { readFileSync } from 'fs';
-import { fileURLToPath } from 'url';
-import { dirname, join } from 'path';
-import {
-  ADDONS,
-  buildStreamUrl,
-  parseStreamsDetailed,
-  mergeItems
-} from './dmm-keyless.js';
-import { DEBRID_SERVICES, checkCacheForHashes } from './debrid.js';
-import { resolveDebridStream, supportsResolve } from './resolve.js';
-import { detectLanguages, detectSubtitles } from './metadata.js';
-import { sortItems as sortByMode } from './sorting.js';
-import { createFilter, resolutionRank } from './filters.js';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-
-const app = express();
-
-// Render (and most clouds) terminate TLS at their proxy: trust X-Forwarded-* headers.
-app.set('trust proxy', 1);
-
-app.use(cors({
-  origin: '*',
-  methods: ['GET', 'OPTIONS'],
-  allowedHeaders: ['*'],
-  credentials: false
-}));
-
-app.use(express.json());
-
-const MANIFEST_BASE = JSON.parse(readFileSync(join(__dirname, 'manifest.json'), 'utf-8'));
-
-/* ------------------------------------------------------------------ *
- * Configuration helpers
- * ------------------------------------------------------------------ */
-
-function getDefaultConfig() {
-  return {
-    display: {
-      showResolution: true,
-      showSourceQuality: true,
-      showCodec: true,
-      showSize: true,
-      showSeeders: true,
-      showFilename: true,
-      showCacheIndicator: true,
-      showUncachedIndicator: false,
-      showAudioLanguages: true,
-      showSubtitles: true,
-      showHdr: true,
-      showAudioFormat: true,
-      showDuration: true,
-      showPackInfo: true
-    },
-    sorting: {
-      mode: 'cache-seeders',
-      limit: 100
-    },
-    debrid: {
-      hideUncached: false,
-      prioritizeCached: true,
-      services: {
-        realdebrid: { enabled: true, apiKey: '' },
-        alldebrid: { enabled: false, apiKey: '' },
-        torbox: { enabled: false, apiKey: '' },
-        premiumize: { enabled: false, apiKey: '' },
-        debridlink: { enabled: false, apiKey: '' },
-        offcloud: { enabled: false, apiKey: '' },
-        highway: { enabled: false, apiKey: '' }
-      }
-    },
-    filters: {
-      minResolution: '',
-      maxResolution: '',
-      excludeKeywords: '3D',
-      languageExclude: '',
-      audioLanguageInclude: '',
-      audioLanguageExclude: '',
-      subtitleLanguageInclude: '',
-      subtitleLanguageExclude: '',
-      only4k: false,
-      only1080p: false,
-      remuxOnly: false,
-      hdrOnly: false,
-      excludeCam: true,
-      timeoutMs: 7000
-    }
-  };
-}
-
-function isPlainObject(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function deepMerge(base, override) {
-  const out = isPlainObject(base) ? { ...base } : base;
-  if (!isPlainObject(override)) return out;
-  for (const [key, value] of Object.entries(override)) {
-    if (isPlainObject(value) && isPlainObject(out[key])) {
-      out[key] = deepMerge(out[key], value);
-    } else {
-      out[key] = value;
-    }
-  }
-  return out;
-}
-
-function decodeConfig(configParam) {
-  const defaults = getDefaultConfig();
-  if (!configParam) return defaults;
-
-  let raw = configParam;
-  try {
-    raw = decodeURIComponent(configParam);
-  } catch {
-    raw = configParam;
-  }
-
-  // Try Base64URL first (what the /configure page generates)
-  try {
-    const b64 = raw.replace(/-/g, '+').replace(/_/g, '/');
-    const json = Buffer.from(b64, 'base64').toString('utf-8');
-    if (json.trim().startsWith('{')) return deepMerge(defaults, JSON.parse(json));
-  } catch {
-    /* ignore */
-  }
-
-  // Fallback: raw URL-encoded JSON
-  try {
-    if (raw.trim().startsWith('{')) return deepMerge(defaults, JSON.parse(raw));
-  } catch {
-    /* ignore */
-  }
-
-  return defaults;
-}
-
-function getBaseUrl(req) {
-  const host = req.get('host') || `localhost:${process.env.PORT || 7000}`;
-  const isLocal = /^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?$/i.test(host);
-  const forwarded = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
-
-  let proto;
-  if (isLocal) {
-    proto = 'http';
-  } else if (forwarded === 'https' || req.secure) {
-    proto = 'https';
-  } else {
-    // Public host without a trustworthy scheme: never emit http:// for Stremio.
-    proto = 'https';
-  }
-  return `${proto}://${host}`;
-}
-
-function getEnabledDebridServices(config) {
-  const servicesConfig = (config.debrid && config.debrid.services) || {};
-  const enabled = [];
-  for (const [id, definition] of Object.entries(DEBRID_SERVICES)) {
-    const serviceConfig = servicesConfig[id];
-    if (serviceConfig && serviceConfig.enabled && typeof serviceConfig.apiKey === 'string' && serviceConfig.apiKey.trim()) {
-      enabled.push({ id, apiKey: serviceConfig.apiKey.trim(), service: definition });
-    }
-  }
-  return enabled;
-}
-
-function resolveLimit(value) {
-  if (value === null || value === undefined) return null;
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (!trimmed || /^(0|unlimited|all|infinity|∞)$/i.test(trimmed)) return null;
-    const parsed = Number(trimmed);
-    return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : null;
-  }
-  if (typeof value === 'number') {
-    return Number.isFinite(value) && value > 0 ? Math.floor(value) : null;
-  }
-  return null;
-}
-
-/* ------------------------------------------------------------------ *
- * Stream metadata helpers
- * ------------------------------------------------------------------ */
-
-function extractMeta(text) {
-  const source = text || '';
-  const upper = source.toUpperCase();
-
-  let resolution = null;
-  const resMatch = upper.match(/(\d{3,4}P|\b4K\b)/);
-  if (resMatch) resolution = resMatch[1] === '4K' ? '4K' : resMatch[1].toLowerCase();
-
-  let sourceQuality = null;
-  if (/REMUX/.test(upper)) sourceQuality = 'REMUX';
-  else if (/BLU-?RAY|BDRIP|BRRIP/.test(upper)) sourceQuality = 'BluRay';
-  else if (/WEB-?DL/.test(upper)) sourceQuality = 'WEB-DL';
-  else if (/WEB-?RIP/.test(upper)) sourceQuality = 'WEBRip';
-  else if (/HDTV/.test(upper)) sourceQuality = 'HDTV';
-  else if (/DVD-?RIP|DVDRIP/.test(upper)) sourceQuality = 'DVDRip';
-  else if (/HDCAM|\bCAM\b/.test(upper)) sourceQuality = 'CAM';
-
-  let codec = null;
-  if (/X265|H\.?265|HEVC/.test(upper)) codec = 'x265/HEVC';
-  else if (/X264|H\.?264|AVC/.test(upper)) codec = 'x264/AVC';
-  else if (/AV1/.test(upper)) codec = 'AV1';
-  else if (/VP9/.test(upper)) codec = 'VP9';
-
-  return { resolution, sourceQuality, codec };
-}
-
-function detectHdr(upper) {
-  const tags = [];
-  if (/\bDOLBY[ .]?VISION\b|\bDOVI\b|\bDV\b/.test(upper)) tags.push('DV');
-  if (/\bHDR10\+/.test(upper)) tags.push('HDR10+');
-  else if (/\bHDR10\b|\bHDR\b/.test(upper)) tags.push('HDR10');
-  if (/\bHLG\b/.test(upper)) tags.push('HLG');
-  return [...new Set(tags)].join(' | ') || null;
-}
-
-function detectAudio(upper) {
-  let format = null;
-  if (/DTS[ ._-]?HD[ ._-]?MA|DTS-HDMA/.test(upper)) format = 'DTS-HD MA';
-  else if (/DTS[ .:]?X\b/.test(upper)) format = 'DTS:X';
-  else if (/TRUE[ ._-]?HD/.test(upper)) format = 'TrueHD';
-  else if (/\bATMOS\b/.test(upper)) format = 'Atmos';
-  else if (/\bEAC3\b|E-AC3|\bDD\+\b|\bDDP/.test(upper)) format = 'EAC3';
-  else if (/\bAC3\b/.test(upper)) format = 'AC3';
-  else if (/\bDTS\b/.test(upper)) format = 'DTS';
-  else if (/\bAAC\b/.test(upper)) format = 'AAC';
-  else if (/\bOPUS\b/.test(upper)) format = 'Opus';
-  else if (/\bFLAC\b/.test(upper)) format = 'FLAC';
-
-  if (format === 'TrueHD' && /\bATMOS\b/.test(upper)) format = 'TrueHD Atmos';
-
-  const channels = upper.match(/\b([257])[.\s]([01])(?![0-9])/);
-  const layout = channels ? `${channels[1]}.${channels[2]}` : null;
-
-  if (format && layout) return `${format} ${layout}`;
-  return format || layout || null;
-}
-
-function detectDuration(text) {
-  let match = text.match(/\b(\d{1,2})\s*h\s*(\d{1,2})\s*m?\b/i);
-  if (match) return `${parseInt(match[1], 10)}h ${String(parseInt(match[2], 10)).padStart(2, '0')}m`;
-
-  match = text.match(/\b(\d{1,2}):(\d{2}):(\d{2})\b/);
-  if (match) return `${parseInt(match[1], 10)}h ${String(parseInt(match[2], 10)).padStart(2, '0')}m`;
-
-  match = text.match(/\b(\d{2,3})\s*min\b/i);
-  if (match) {
-    const total = parseInt(match[1], 10);
-    return `${Math.floor(total / 60)}h ${String(total % 60).padStart(2, '0')}m`;
-  }
-  return null;
-}
-
-function detectPack(upper) {
-  const range = upper.match(/\bS(\d{1,2})\s*-\s*S?(\d{1,2})\b/);
-  if (range) return `S${range[1]}-S${range[2]}`;
-  const named = upper.match(/\b(?:COMPLETE|BOXSET|COLLECTION|TRILOGY|SAGA)\b/);
-  if (named) return named[0];
-  if (/\bPACK\b/.test(upper)) return 'PACK';
-  if (/\bCHAPTERS?\b/.test(upper)) return 'Chapters';
-  return null;
-}
-
-function extractRichMeta(text) {
-  const source = text || '';
-  const upper = source.toUpperCase();
-  return {
-    languages: detectLanguages(source),
-    subtitles: detectSubtitles(source),
-    hdr: detectHdr(upper),
-    audio: detectAudio(upper),
-    duration: detectDuration(source),
-    pack: detectPack(upper)
-  };
-}
-
-function isCached(item, config) {
-  if (config._hasDebridKeys) {
-    if (item.cachedBy && item.cachedBy.length) return true;
-    // All configured services failed: fall back to the free addon cache signal.
-    if (config._cacheCheckFailed) return !!item.freeCached;
-    return false;
-  }
-  return !!item.freeCached;
-}
-
-function sortItems(items, config) {
-  return sortByMode(items, {
-    mode: config.sorting.mode,
-    cached: (item) => isCached(item, config),
-    rank: (item) => resolutionRank(extractMeta(item.searchText || item.title || '').resolution) || 0
-  });
-}
-
-function cacheBadges(item, config) {
-  const badges = [];
-
-  if (config.display.showCacheIndicator) {
-    for (const id of item.cachedBy || []) {
-      const definition = DEBRID_SERVICES[id];
-      if (definition) badges.push(`${definition.icon || ''} ${definition.badge}`.trim());
-    }
-    // No keys configured (or every check failed): keep the generic free-addon indicator.
-    if (!badges.length && item.freeCached && (!config._hasDebridKeys || config._cacheCheckFailed)) {
-      badges.push('✅');
-    }
-  }
-
-  if (!badges.length && config.display.showUncachedIndicator && !isCached(item, config)) {
-    badges.push('🌐 P2P');
-  }
-
-  return badges.length ? [...new Set(badges)].join(' • ') : null;
-}
-
-function buildName(item, config, meta) {
-  const display = config.display;
-  const parts = [];
-
-  const badges = cacheBadges(item, config);
-  if (badges) parts.push(badges);
-
-  if (display.showResolution && meta.resolution) parts.push(`🎬 ${meta.resolution}`);
-  if (display.showSourceQuality && meta.sourceQuality) parts.push(`💿 ${meta.sourceQuality}`);
-
-  return parts.length ? parts.join(' | ') : 'DMM';
-}
-
-function buildTitle(item, config, rich, meta, playService) {
-  const display = config.display;
-  const lines = [];
-
-  const details = [];
-  if (display.showCodec && meta.codec) details.push(`🎞️ ${meta.codec}`);
-  if (display.showHdr && rich.hdr) details.push(`✨ ${rich.hdr}`);
-  if (display.showSize && item.formattedSize) details.push(`💾 ${item.formattedSize}`);
-  if (display.showSeeders) details.push(`🌱 ${item.seeders}`);
-  if (details.length) lines.push(details.join(' • '));
-
-  const audio = [];
-  if (display.showAudioLanguages && rich.languages.length) audio.push(`🔊 Audio: ${rich.languages.join('/')}`);
-  if (display.showSubtitles && rich.subtitles.present) {
-    audio.push(`💬 Subs: ${rich.subtitles.languages.length ? rich.subtitles.languages.join('/') : 'yes'}`);
-  }
-  if (display.showAudioFormat && rich.audio) audio.push(`🎧 ${rich.audio}`);
-  if (display.showDuration && rich.duration) audio.push(`⏱️ ${rich.duration}`);
-  if (audio.length) lines.push(audio.join(' • '));
-
-  const footer = [];
-  if (display.showPackInfo && rich.pack) footer.push(`📁 ${rich.pack}`);
-  if (display.showFilename && (item.filename || item.title)) footer.push(`📄 ${item.filename || item.title}`);
-  if (playService) {
-    const definition = DEBRID_SERVICES[playService];
-    footer.push(`▶️ ${definition ? definition.label : playService}`);
-  }
-  if (footer.length) lines.push(footer.join(' • '));
-
-  return lines.filter(Boolean).join('\n') || item.title || 'DMM';
-}
-
-function choosePlayService(item, config) {
-  const map = config._debridMap || {};
-  for (const id of item.cachedBy || []) {
-    const entry = map[id];
-    if (entry && entry.apiKey && supportsResolve(id)) return id;
-  }
-  return null;
-}
-
-function makeStream(item, config, baseUrl) {
-  const text = item.searchText || item.title || '';
-  const meta = extractMeta(text);
-  const rich = extractRichMeta(text);
-  const playService = choosePlayService(item, config);
-
-  const stream = {
-    name: buildName(item, config, meta),
-    title: buildTitle(item, config, rich, meta, playService),
-    behaviorHints: {
-      bingeGroup: `dmm|${item.infoHash}|${item.fileIdx == null ? '' : item.fileIdx}`,
-      filename: item.filename || item.title,
-      notWebReady: true
-    }
-  };
-
-  if (playService) {
-    const entry = config._debridMap[playService];
-    const token = Buffer.from(JSON.stringify({ s: playService, k: entry.apiKey })).toString('base64url');
-    stream.url = `${baseUrl}/play/${token}/${item.infoHash}/${item.fileIdx == null ? 'null' : item.fileIdx}`;
-  } else if (item.infoHash) {
-    stream.infoHash = item.infoHash;
-    if (item.fileIdx != null) stream.fileIdx = item.fileIdx;
-  } else if (item.magnetUrl) {
-    stream.url = item.magnetUrl;
-  }
-
-  return stream;
-}
-
-/* ------------------------------------------------------------------ *
- * Network
- * ------------------------------------------------------------------ */
-
-async function fetchJsonWithTimeout(url, label, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      headers: { Accept: 'application/json,text/plain,*/*;q=0.8' },
-      signal: controller.signal
-    });
-    if (res.status === 429) throw new Error('Rate limited');
-    if (res.status === 401 || res.status === 403) throw new Error('Unauthorized');
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.text();
-  } catch (err) {
-    if (err.name === 'AbortError') throw new Error(`Timeout (${timeoutMs}ms) for ${label}`);
-    throw err;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/* ------------------------------------------------------------------ *
- * Manifest
- * ------------------------------------------------------------------ */
-
-function makeManifest() {
-  return {
-    ...MANIFEST_BASE,
-    resources: ['stream'],
-    types: ['movie', 'series'],
-    idPrefixes: ['tt'],
-    catalogs: [],
-    behaviorHints: { configurable: true, configurationRequired: false }
-  };
-}
-
-/* ------------------------------------------------------------------ *
- * Configure page
- * ------------------------------------------------------------------ */
-
-function escapeHtml(value) {
-  return String(value == null ? '' : value)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
 function makeConfigureHtml(configParam, baseUrl) {
   const config = configParam ? decodeConfig(configParam) : getDefaultConfig();
   const encodedConfig = configParam || Buffer.from(JSON.stringify(config)).toString('base64url');
@@ -481,6 +22,11 @@ function makeConfigureHtml(configParam, baseUrl) {
         <input type="password" name="debrid.services.${service.id}.apiKey" value="${escapeHtml(apiKey)}" placeholder="${escapeHtml(placeholder)}" autocomplete="off" spellcheck="false">
       </div>`;
   }).join('\n');
+
+  // Escape all dynamic values for safe HTML attribute interpolation
+  const escFullManifestUrl = escapeHtml(fullManifestUrl);
+  const escStremioUrl = escapeHtml(stremioUrl);
+  const escConfigPreview = escapeHtml(JSON.stringify(config, null, 2));
 
   return `<!DOCTYPE html>
 <html lang="fr">
@@ -545,12 +91,12 @@ function makeConfigureHtml(configParam, baseUrl) {
       <p class="hint">Copy the Manifest URL or click "Install in Stremio" to add directly. The URL is always HTTPS.</p>
       <div class="url-box">
         <strong>Manifest URL:</strong><br>
-        <code id="manifestUrl">${fullManifestUrl}</code>
-        <button class="copy-btn" data-copy-manifest="${fullManifestUrl}" onclick="window.copyToClipboard && window.copyToClipboard('${fullManifestUrl}', this, 'Copy')">Copy</button>
+        <code id="manifestUrl">${escFullManifestUrl}</code>
+        <button class="copy-btn" data-copy-manifest="${escFullManifestUrl}">Copy</button>
       </div>
       <div class="btn-group">
-        <a class="btn btn-primary" id="installLink" href="${stremioUrl}" target="_blank">📥 Install in Stremio</a>
-        <button class="btn btn-secondary" data-copy-manifest="${fullManifestUrl}" onclick="window.copyToClipboard && window.copyToClipboard('${fullManifestUrl}', this, '📋 Copy Manifest URL')">📋 Copy Manifest URL</button>
+        <a class="btn btn-primary" id="installLink" href="${escStremioUrl}" target="_blank">📥 Install in Stremio</a>
+        <button class="btn btn-secondary" data-copy-manifest="${escFullManifestUrl}">📋 Copy Manifest URL</button>
       </div>
     </div>
 
@@ -588,7 +134,7 @@ function makeConfigureHtml(configParam, baseUrl) {
             <option value="cache-resolution" ${config.sorting.mode === 'cache-resolution' ? 'selected' : ''}>Cache first, then Resolution ↓</option>
             <option value="cache-seeders" ${config.sorting.mode === 'cache-seeders' ? 'selected' : ''}>Cache first, then Seeders ↓</option>
             <option value="cache-size" ${config.sorting.mode === 'cache-size' ? 'selected' : ''}>Cache first, then Size ↓</option>
-            <option value="resolution-cache" ${config.sorting.mode === 'resolution-cache' ? 'selected' : ''}>Resolution first, then Cache &amp; Seeders</option>
+            <option value="resolution-cache" ${config.sorting.mode === 'resolution-cache' ? 'selected' : ''}>Resolution first, then Cache & Seeders</option>
             <option value="seeders" ${config.sorting.mode === 'seeders' ? 'selected' : ''}>Seeders ↓</option>
             <option value="size" ${config.sorting.mode === 'size' ? 'selected' : ''}>File Size ↓</option>
           </select>
@@ -605,14 +151,14 @@ function makeConfigureHtml(configParam, baseUrl) {
       <h2>⚡ Presets</h2>
       <p class="hint">Apply a preset, then Save & Generate New URL.</p>
       <div class="btn-group">
-        <button type="button" class="btn btn-secondary" data-preset="uhd" onclick="window.applyPreset && window.applyPreset('uhd')">🎬 4K / HDR</button>
-        <button type="button" class="btn btn-secondary" data-preset="cache" onclick="window.applyPreset && window.applyPreset('cache')">⚡ Débrid Cache Only</button>
-        <button type="button" class="btn btn-secondary" data-preset="balanced" onclick="window.applyPreset && window.applyPreset('balanced')">⚖️ Équilibré</button>
+        <button type="button" class="btn btn-secondary" data-preset="uhd">🎬 4K / HDR</button>
+        <button type="button" class="btn btn-secondary" data-preset="cache">⚡ Débrid Cache Only</button>
+        <button type="button" class="btn btn-secondary" data-preset="balanced">⚖️ Équilibré</button>
       </div>
     </div>
 
     <div class="card">
-      <h2>☁️ Debrid Services &amp; API Keys</h2>
+      <h2>☁️ Debrid Services & API Keys</h2>
       <p class="hint">Add one or more API keys to verify instant availability per service. Badges show exactly where each stream is cached (⚡ RD+, ☁️ AD+, 📦 TB+...). Cached streams are played through a short-lived <code>/play</code> redirect that resolves a direct debrid URL server-side.</p>
       ${serviceRows}
       <div class="toggle-group" style="margin-top: 12px;">
@@ -706,25 +252,25 @@ function makeConfigureHtml(configParam, baseUrl) {
     <div class="card">
       <h2>📤 Import / Export</h2>
       <div class="btn-group" style="margin-bottom: 12px;">
-        <button type="button" class="btn btn-secondary" id="copyJsonBtn" onclick="window.copyConfigJson && window.copyConfigJson(this)">📋 Copy JSON</button>
-        <button type="button" class="btn btn-secondary" id="copyB64Btn" onclick="window.copyConfigBase64 && window.copyConfigBase64(this)">📋 Copy Base64</button>
+        <button type="button" class="btn btn-secondary" id="copyJsonBtn">📋 Copy JSON</button>
+        <button type="button" class="btn btn-secondary" id="copyB64Btn">📋 Copy Base64</button>
       </div>
       <div class="section">
         <label for="configImport">Import JSON or Base64</label>
         <textarea id="configImport" rows="4" placeholder="Paste JSON or Base64URL config here..."></textarea>
         <div class="btn-group">
-          <button type="button" class="btn btn-secondary" id="importBtn" onclick="window.importConfig && window.importConfig()">📥 Import</button>
+          <button type="button" class="btn btn-secondary" id="importBtn">📥 Import</button>
         </div>
       </div>
     </div>
-      <button type="button" class="btn btn-primary" id="saveBtn" onclick="window.saveConfig && window.saveConfig()">💾 Save & Generate New URL</button>
-      <button type="button" class="btn btn-secondary" id="resetBtn" onclick="window.resetToDefaults && window.resetToDefaults()">🔄 Reset to Defaults</button>
+      <button type="button" class="btn btn-primary" id="saveBtn">💾 Save & Generate New URL</button>
+      <button type="button" class="btn btn-secondary" id="resetBtn">🔄 Reset to Defaults</button>
     </div>
   </form>
 
   <div class="card">
     <h2>📦 Current Config (JSON)</h2>
-    <div class="config-preview" id="configPreview">${escapeHtml(JSON.stringify(config, null, 2))}</div>
+    <div class="config-preview" id="configPreview">${escConfigPreview}</div>
   </div>
 
   <script>
@@ -1027,261 +573,3 @@ function makeConfigureHtml(configParam, baseUrl) {
 </body>
 </html>`;
 }
-
-/* ------------------------------------------------------------------ *
- * Routes
- * ------------------------------------------------------------------ */
-
-app.get('/manifest.json', (req, res) => {
-  res.set({
-    'Access-Control-Allow-Origin': '*',
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'public, max-age=3600'
-  });
-  res.json(makeManifest());
-});
-
-app.get('/:config/manifest.json', (req, res) => {
-  res.set({
-    'Access-Control-Allow-Origin': '*',
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'public, max-age=3600'
-  });
-  res.json(makeManifest());
-});
-
-app.get('/configure', (req, res) => {
-  res.set({
-    'Access-Control-Allow-Origin': '*',
-    'Content-Type': 'text/html; charset=utf-8',
-    'Cache-Control': 'no-cache'
-  });
-  res.send(makeConfigureHtml(null, getBaseUrl(req)));
-});
-
-app.get('/:config/configure', (req, res) => {
-  res.set({
-    'Access-Control-Allow-Origin': '*',
-    'Content-Type': 'text/html; charset=utf-8',
-    'Cache-Control': 'no-cache'
-  });
-  res.send(makeConfigureHtml(req.params.config, getBaseUrl(req)));
-});
-
-app.get('/play/:token/:hash/:fileIdx', async (req, res) => {
-  res.set({
-    'Access-Control-Allow-Origin': '*',
-    'Cache-Control': 'no-store'
-  });
-
-  const { token, hash, fileIdx } = req.params;
-
-  let payload;
-  try {
-    payload = JSON.parse(Buffer.from(token, 'base64url').toString('utf-8'));
-  } catch {
-    return res.status(400).send('Invalid playback token');
-  }
-
-  const serviceId = payload && payload.s;
-  const apiKey = payload && payload.k;
-  const definition = DEBRID_SERVICES[serviceId];
-  if (!definition || !supportsResolve(serviceId) || !apiKey) {
-    return res.status(400).send('Unsupported debrid service');
-  }
-  if (!/^[0-9a-f]{40}$/i.test(hash)) {
-    return res.status(400).send('Invalid infoHash');
-  }
-
-  const parsedIdx = fileIdx === 'null' || fileIdx === '' ? null : Number.parseInt(fileIdx, 10);
-  const timeoutMs = Number(process.env.RESOLVE_TIMEOUT_MS) || 20000;
-
-  try {
-    const url = await resolveDebridStream({
-      serviceId,
-      apiKey,
-      infoHash: hash,
-      fileIdx: Number.isInteger(parsedIdx) ? parsedIdx : null,
-      filename: typeof req.query.filename === 'string' ? req.query.filename : '',
-      timeoutMs
-    });
-    res.redirect(302, url);
-  } catch (err) {
-    const message = err && err.message ? err.message : String(err);
-    console.error(`[play] ${serviceId}/${hash}/${fileIdx}: ${message}`);
-    res.status(502).send(`Could not resolve this stream via ${definition.label}: ${message}`);
-  }
-});
-
-async function handleStreamRequest(req, res, config, configParam) {
-  const startedAt = Date.now();
-  res.set({
-    'Access-Control-Allow-Origin': '*',
-    'Content-Type': 'application/json; charset=utf-8'
-  });
-
-  try {
-    const { type, id } = req.params;
-    const parts = id.split(':');
-    const imdbId = parts[0];
-    const season = parts[1] ? parseInt(parts[1], 10) : null;
-    const episode = parts[2] ? parseInt(parts[2], 10) : null;
-    const label = configParam ? 'custom' : 'default';
-
-    if (!/^tt\d+$/.test(imdbId)) {
-      console.log(`[stream] ${label} ${type}/${id} -> invalid id, returning []`);
-      return res.json({ streams: [] });
-    }
-
-    const timeoutMs = Math.min(Math.max(Number(config.filters.timeoutMs) || 7000, 2000), 15000);
-    const baseUrl = getBaseUrl(req);
-    const enabledServices = getEnabledDebridServices(config);
-    const checkableServices = enabledServices.filter(
-      (service) => service.service.supportsCheck !== false && typeof service.service.check === 'function'
-    );
-    config._hasDebridKeys = checkableServices.length > 0;
-    config._configuredServiceIds = enabledServices.map((service) => service.id);
-    config._debridMap = Object.fromEntries(
-      enabledServices.map((service) => [service.id, { apiKey: service.apiKey, service: service.service }])
-    );
-    const limit = resolveLimit(config.sorting.limit);
-
-    console.log(`[stream] ${label} ${type}/${id} timeout=${timeoutMs}ms sort=${config.sorting.mode} limit=${limit == null ? 'unlimited' : limit} hideUncached=${config.debrid.hideUncached} keys=[${checkableServices.map((service) => service.id).join(',')}]`);
-
-    const settled = await Promise.allSettled(
-      ADDONS.map(async (addon) => {
-        const streamUrl = buildStreamUrl(addon.baseUrl, imdbId, type, season, episode);
-        const body = await fetchJsonWithTimeout(streamUrl, addon.name, timeoutMs);
-        const { items, stats } = parseStreamsDetailed(body, { id: 'dmm', name: 'DMM' }, imdbId, true, false, null);
-        return { name: addon.name, items, stats };
-      })
-    );
-
-    const perSource = [];
-    let all = [];
-    for (const result of settled) {
-      if (result.status === 'fulfilled') {
-        const { name, items, stats } = result.value;
-        const skips = [];
-        if (stats.invalidTitle) skips.push(`title:${stats.invalidTitle}`);
-        if (stats.invalidHash) skips.push(`hash:${stats.invalidHash}`);
-        if (stats.seasonMismatch) skips.push(`season:${stats.seasonMismatch}`);
-        if (stats.parseError) skips.push(`parse:${stats.parseError}`);
-        perSource.push(`${name}=${stats.total}${skips.length ? `(${skips.join(',')})` : ''}`);
-        all = all.concat(items);
-      } else {
-        perSource.push(`failed(${result.reason && result.reason.message ? result.reason.message : result.reason})`);
-      }
-    }
-
-    const merged = mergeItems(all);
-
-    // Debrid cache verification (only when API keys are configured)
-    let cacheMap = new Map();
-    let checkedServices = [];
-    if (checkableServices.length) {
-      const uniqueHashes = [...new Set(merged.map((item) => item.infoHash).filter(Boolean))].slice(0, 300);
-      const budget = Math.max(1500, Math.min(timeoutMs - 500, 4500));
-      const cacheResult = await checkCacheForHashes(uniqueHashes, checkableServices, budget);
-      cacheMap = cacheResult.map;
-      checkedServices = cacheResult.checkedServices || [];
-    }
-
-    const cacheCheckFailed = checkableServices.length > 0
-      && checkedServices.length > 0
-      && checkedServices.every((service) => service.error);
-    const failedServiceIds = new Set(
-      checkedServices.filter((service) => service.error).map((service) => service.id)
-    );
-    config._cacheCheckFailed = cacheCheckFailed;
-
-    for (const item of merged) {
-      const services = cacheMap.get(item.infoHash);
-      item.cachedBy = services ? [...services] : [];
-      // Per-service fallback: when a check is unavailable, trust the free addon
-      // signal for that exact service so playback resolution can still be tried.
-      if (item.freeCached && item.freeCachedService && config._debridMap[item.freeCachedService]) {
-        const id = item.freeCachedService;
-        if (!item.cachedBy.includes(id) && (cacheCheckFailed || failedServiceIds.has(id))) {
-          item.cachedBy.push(id);
-        }
-      }
-    }
-
-    const filter = createFilter(config, {
-      isCached: (item) => isCached(item, config),
-      meta: (item) => extractMeta(item.searchText || item.title || ''),
-      rich: (item) => extractRichMeta(item.searchText || item.title || ''),
-      rank: (item) => resolutionRank(extractMeta(item.searchText || item.title || '').resolution)
-    });
-
-    const cachedCount = merged.filter((item) => isCached(item, config)).length;
-    const subtitleCount = merged.filter(
-      (item) => extractRichMeta(item.searchText || item.title || '').subtitles.present
-    ).length;
-    const filterStats = {};
-    let filtered = [];
-    for (const item of merged) {
-      const reason = filter(item);
-      if (reason) filterStats[reason] = (filterStats[reason] || 0) + 1;
-      else filtered.push(item);
-    }
-    filtered = sortItems(filtered, config);
-    const filteredCount = filtered.length;
-    if (limit != null) filtered = filtered.slice(0, limit);
-
-    const streams = filtered.map((item) => makeStream(item, config, baseUrl));
-
-    const cacheSummary = checkedServices
-      .map((service) => (service.error ? `${service.id}:err(${service.error})` : `${service.id}:${service.cached}`))
-      .join(',');
-
-    const filterSummary = Object.entries(filterStats)
-      .sort((a, b) => b[1] - a[1])
-      .map(([reason, count]) => `${reason}:${count}`)
-      .join(',') || 'none';
-
-    console.log(
-      `[stream] diag ${label} ${type}/${id} sort=${config.sorting.mode} limit=${limit == null ? 'unlimited' : limit} `
-      + `raw[${perSource.join(', ')}] total=${all.length} merged=${merged.length} duplicates=${all.length - merged.length} `
-      + `cached=${cachedCount}/${merged.length} cache[${cacheSummary}] subs=${subtitleCount} `
-      + `filter{${filterSummary}} kept=${filteredCount} returned=${streams.length} in ${Date.now() - startedAt}ms`
-    );
-
-    res.json({ streams });
-  } catch (err) {
-    console.error(`[stream] error after ${Date.now() - startedAt}ms:`, err);
-    res.json({ streams: [] });
-  }
-}
-
-app.get('/stream/:type/:id.json', (req, res) => {
-  handleStreamRequest(req, res, getDefaultConfig(), null);
-});
-
-app.get('/:config/stream/:type/:id.json', (req, res) => {
-  handleStreamRequest(req, res, decodeConfig(req.params.config), req.params.config);
-});
-
-app.get('/meta/:type/:id.json', (req, res) => {
-  res.set({
-    'Access-Control-Allow-Origin': '*',
-    'Content-Type': 'application/json; charset=utf-8'
-  });
-  res.json({ meta: null });
-});
-
-app.get('/:config/meta/:type/:id.json', (req, res) => {
-  res.set({
-    'Access-Control-Allow-Origin': '*',
-    'Content-Type': 'application/json; charset=utf-8'
-  });
-  res.json({ meta: null });
-});
-
-const PORT = process.env.PORT || 7000;
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`DMM Keyless Stremio addon running on port ${PORT}`);
-  console.log(`Manifest:   http://localhost:${PORT}/manifest.json`);
-  console.log(`Configure:  http://localhost:${PORT}/configure`);
-});
