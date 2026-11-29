@@ -1,0 +1,470 @@
+import fetch from 'node-fetch';
+import { createHash } from 'crypto';
+
+const RESOLVE_TTL = 45 * 60 * 1000;
+const NEG_TTL = 20 * 1000;
+const MEM_LIMIT = 5000;
+
+const resolveCache = new Map();
+
+function fresh(entry) {
+  return entry && Date.now() - entry.ts < entry.ttl;
+}
+
+function prune(map) {
+  if (map.size < MEM_LIMIT) return;
+  const now = Date.now();
+  for (const [key, entry] of map) {
+    if (now - entry.ts >= entry.ttl) map.delete(key);
+  }
+}
+
+function cacheGet(map, key) {
+  const entry = map.get(key);
+  if (fresh(entry)) return entry.value;
+  if (entry) map.delete(key);
+  return undefined;
+}
+
+function cacheSet(map, key, value, ttl) {
+  map.set(key, { value, ts: Date.now(), ttl });
+  prune(map);
+}
+
+function keyHash(apiKey) {
+  return createHash('sha256').update(String(apiKey)).digest('hex').slice(0, 16);
+}
+
+function magnetFor(hash, name) {
+  const dn = name ? `&dn=${encodeURIComponent(name)}` : '';
+  return `magnet:?xt=urn:btih:${hash}${dn}`;
+}
+
+function isHash(value) {
+  return /^[0-9a-f]{40}$/i.test(String(value || ''));
+}
+
+async function fetchJson(url, options, timeoutMs, label) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(1000, timeoutMs));
+  try {
+    const res = await fetch(url, { ...options, signal: controller.signal });
+    if (res.status === 401 || res.status === 403) throw new Error(`${label} rejected (${res.status})`);
+    if (res.status === 404) throw new Error(`${label} not found (404)`);
+    if (!res.ok) throw new Error(`${label} HTTP ${res.status}`);
+    const text = await res.text();
+    if (!text) return {};
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error(`${label} returned invalid JSON`);
+    }
+  } catch (err) {
+    if (err.name === 'AbortError') throw new Error(`${label} timeout (${timeoutMs}ms)`);
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function pollUntil(fn, { timeoutMs, intervalMs = 1500, label }) {
+  const deadline = Date.now() + Math.max(2000, timeoutMs);
+  let lastError = null;
+  while (Date.now() < deadline) {
+    try {
+      const value = await fn();
+      if (value) return value;
+    } catch (err) {
+      lastError = err;
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(intervalMs, remaining)));
+  }
+  throw lastError || new Error(`${label} timed out`);
+}
+
+function largestFileIndex(files) {
+  let best = 0;
+  let bestSize = -1;
+  (files || []).forEach((file, index) => {
+    const size = Number(file && (file.size || file.bytes)) || 0;
+    const name = String((file && (file.name || file.path)) || '');
+    const video = /\.(mkv|mp4|avi|mov|m4v|webm|ts|m2ts)$/i.test(name) || !name;
+    if (video && size > bestSize) {
+      best = index;
+      bestSize = size;
+    }
+  });
+  return best;
+}
+
+/* ------------------------------------------------------------------ *
+ * Real-Debrid
+ * ------------------------------------------------------------------ */
+
+async function resolveRealDebrid({ apiKey, infoHash, fileIdx, filename, timeoutMs }) {
+  const base = 'https://api.real-debrid.com/rest/1.0';
+  const auth = { Authorization: `Bearer ${apiKey}` };
+  const form = { 'Content-Type': 'application/x-www-form-urlencoded' };
+  const magnet = magnetFor(infoHash, filename);
+
+  const list = await fetchJson(`${base}/torrents?limit=100`, { headers: auth }, timeoutMs, 'Real-Debrid list');
+  const existing = Array.isArray(list)
+    ? list.find((torrent) => String(torrent.hash || '').toLowerCase() === infoHash)
+    : null;
+
+  let torrentId = existing ? existing.id : null;
+  if (!torrentId) {
+    try {
+      const added = await fetchJson(`${base}/torrents/addMagnet`, {
+        method: 'POST',
+        headers: { ...auth, ...form },
+        body: new URLSearchParams({ magnet }).toString()
+      }, timeoutMs, 'Real-Debrid add');
+      torrentId = added && added.id;
+    } catch (err) {
+      // The torrent may already be in the account but outside the first page.
+      if (!/already|exist|duplicate|400/i.test(err.message || '')) throw err;
+      const retryList = await fetchJson(`${base}/torrents?limit=100`, { headers: auth }, timeoutMs, 'Real-Debrid list');
+      const found = Array.isArray(retryList)
+        ? retryList.find((torrent) => String(torrent.hash || '').toLowerCase() === infoHash)
+        : null;
+      torrentId = found && found.id;
+      if (!torrentId) throw err;
+    }
+  }
+  if (!torrentId) throw new Error('Real-Debrid: no torrent id');
+
+  let info = await fetchJson(`${base}/torrents/info/${torrentId}`, { headers: auth }, timeoutMs, 'Real-Debrid info');
+  if (info && info.status === 'waiting_files_selection') {
+    const files = info.files || [];
+    const selected = fileIdx != null && files[fileIdx] ? files[fileIdx] : files[largestFileIndex(files)];
+    if (selected && selected.id != null) {
+      await fetchJson(`${base}/torrents/selectFiles/${torrentId}`, {
+        method: 'POST',
+        headers: { ...auth, ...form },
+        body: new URLSearchParams({ files: String(selected.id) }).toString()
+      }, timeoutMs, 'Real-Debrid select');
+    }
+  }
+
+  info = await pollUntil(async () => {
+    const current = await fetchJson(`${base}/torrents/info/${torrentId}`, { headers: auth }, timeoutMs, 'Real-Debrid info');
+    if (!current) return null;
+    if (current.status === 'error' || current.status === 'magnet_error' || current.status === 'virus' || current.status === 'dead') {
+      throw new Error(`Real-Debrid: torrent ${current.status}`);
+    }
+    if (current.status === 'waiting_files_selection') {
+      const files = current.files || [];
+      const selected = fileIdx != null && files[fileIdx] ? files[fileIdx] : files[largestFileIndex(files)];
+      if (selected && selected.id != null) {
+        await fetchJson(`${base}/torrents/selectFiles/${torrentId}`, {
+          method: 'POST',
+          headers: { ...auth, ...form },
+          body: new URLSearchParams({ files: String(selected.id) }).toString()
+        }, timeoutMs, 'Real-Debrid select');
+      }
+      return null;
+    }
+    if (current.status === 'downloaded' && Array.isArray(current.links) && current.links.length) return current;
+    return null;
+  }, { timeoutMs, label: 'Real-Debrid download' });
+
+  const link = info.links[fileIdx != null && info.links[fileIdx] ? fileIdx : 0] || info.links[0];
+  if (!link) throw new Error('Real-Debrid: no link');
+
+  const unlocked = await fetchJson(`${base}/unrestrict/link`, {
+    method: 'POST',
+    headers: { ...auth, ...form },
+    body: new URLSearchParams({ link }).toString()
+  }, timeoutMs, 'Real-Debrid unlock');
+  if (!unlocked || !unlocked.download) throw new Error('Real-Debrid: no download URL');
+  return unlocked.download;
+}
+
+/* ------------------------------------------------------------------ *
+ * AllDebrid
+ * ------------------------------------------------------------------ */
+
+function allDebridMagnet(data) {
+  if (!data) return null;
+  if (Array.isArray(data.magnets)) return data.magnets[0] || null;
+  if (data.magnet) return data.magnet;
+  if (data.magnets && typeof data.magnets === 'object') {
+    const values = Object.values(data.magnets);
+    return values[0] || null;
+  }
+  return null;
+}
+
+async function resolveAllDebrid({ apiKey, infoHash, fileIdx, filename, timeoutMs }) {
+  const base = 'https://api.alldebrid.com/v4';
+  const agent = 'stremio-dmm-keyless';
+  const magnet = magnetFor(infoHash, filename);
+
+  const uploaded = await fetchJson(`${base}/magnet/upload?agent=${agent}&apikey=${encodeURIComponent(apiKey)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ 'magnets[]': magnet }).toString()
+  }, timeoutMs, 'AllDebrid upload');
+  if (uploaded && uploaded.status && uploaded.status !== 'success') {
+    throw new Error(`AllDebrid upload: ${(uploaded.error && (uploaded.error.message || uploaded.error.code)) || 'error'}`);
+  }
+  const magnetInfo = allDebridMagnet(uploaded.data);
+  const magnetId = magnetInfo && magnetInfo.id;
+  if (!magnetId) throw new Error('AllDebrid: no magnet id');
+
+  const ready = await pollUntil(async () => {
+    const status = await fetchJson(
+      `${base}/magnet/status?id=${encodeURIComponent(magnetId)}&agent=${agent}&apikey=${encodeURIComponent(apiKey)}`,
+      {},
+      timeoutMs,
+      'AllDebrid status'
+    );
+    if (status && status.status && status.status !== 'success') {
+      throw new Error(`AllDebrid status: ${(status.error && (status.error.message || status.error.code)) || 'error'}`);
+    }
+    const current = allDebridMagnet(status.data);
+    if (!current) return null;
+    const code = Number(current.statusCode);
+    if (code === 4 || current.ready === true || current.status === 'Ready') return current;
+    if (current.status === 'Error' || code >= 5) throw new Error(`AllDebrid: magnet ${current.status || code}`);
+    return null;
+  }, { timeoutMs, label: 'AllDebrid download' });
+
+  const links = Array.isArray(ready.links) ? ready.links : [];
+  if (!links.length) throw new Error('AllDebrid: no links');
+  const chosen = links[fileIdx != null && links[fileIdx] ? fileIdx : largestFileIndex(links.map((link) => ({ size: link.size, name: link.filename })))] || links[0];
+  const linkUrl = chosen.link || chosen.url;
+  if (!linkUrl) throw new Error('AllDebrid: no link URL');
+
+  const unlocked = await fetchJson(
+    `${base}/link/unlock?agent=${agent}&apikey=${encodeURIComponent(apiKey)}&link=${encodeURIComponent(linkUrl)}`,
+    {},
+    timeoutMs,
+    'AllDebrid unlock'
+  );
+  if (unlocked && unlocked.status && unlocked.status !== 'success') {
+    throw new Error(`AllDebrid unlock: ${(unlocked.error && (unlocked.error.message || unlocked.error.code)) || 'error'}`);
+  }
+  const finalUrl = unlocked && unlocked.data && unlocked.data.link;
+  if (!finalUrl) throw new Error('AllDebrid: no download URL');
+  return finalUrl;
+}
+
+/* ------------------------------------------------------------------ *
+ * TorBox
+ * ------------------------------------------------------------------ */
+
+function torboxTorrent(data) {
+  if (!data) return null;
+  if (Array.isArray(data)) return data[0] || null;
+  if (data.torrent) return data.torrent;
+  return data;
+}
+
+async function resolveTorBox({ apiKey, infoHash, fileIdx, filename, timeoutMs }) {
+  const base = 'https://api.torbox.app/v1/api';
+  const auth = { Authorization: `Bearer ${apiKey}` };
+  const magnet = magnetFor(infoHash, filename);
+
+  let torrentId = null;
+  try {
+    const created = await fetchJson(`${base}/torrents/createtorrent`, {
+      method: 'POST',
+      headers: { ...auth, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ magnet, seed: '1' }).toString()
+    }, timeoutMs, 'TorBox create');
+    if (created && created.success === false) throw new Error(created.detail || created.error || 'create failed');
+    const info = torboxTorrent(created && created.data);
+    torrentId = info && (info.torrent_id || info.id);
+  } catch (err) {
+    if (!/already|exist|duplicate/i.test(err.message || '')) throw err;
+  }
+
+  if (!torrentId) {
+    const list = await fetchJson(`${base}/torrents/mylist?bypass_cache=true`, { headers: auth }, timeoutMs, 'TorBox list');
+    if (list && list.success === false) throw new Error(list.detail || list.error || 'list failed');
+    const items = Array.isArray(list && list.data) ? list.data : [];
+    const existing = items.find((torrent) => String(torrent.hash || '').toLowerCase() === infoHash);
+    torrentId = existing && existing.id;
+  }
+  if (!torrentId) throw new Error('TorBox: no torrent id');
+
+  const ready = await pollUntil(async () => {
+    const json = await fetchJson(`${base}/torrents/mylist?id=${encodeURIComponent(torrentId)}&bypass_cache=true`, { headers: auth }, timeoutMs, 'TorBox info');
+    if (json && json.success === false) throw new Error(json.detail || json.error || 'info failed');
+    const torrent = torboxTorrent(json && json.data);
+    if (!torrent) return null;
+    const state = String(torrent.download_state || '').toLowerCase();
+    if (torrent.download_present === true || state === 'cached' || state === 'completed' || state === 'uploading') return torrent;
+    if (state === 'error' || state === 'failed') throw new Error('TorBox: torrent error');
+    return null;
+  }, { timeoutMs, label: 'TorBox download' });
+
+  const files = Array.isArray(ready.files) ? ready.files : [];
+  const chosen = files[fileIdx != null && files[fileIdx] ? fileIdx : largestFileIndex(files)] || files[0];
+  const fileId = chosen && (chosen.id != null ? chosen.id : chosen.file_id);
+  if (fileId == null) throw new Error('TorBox: no file id');
+
+  const link = await fetchJson(
+    `${base}/torrents/requestdl?token=${encodeURIComponent(apiKey)}&torrent_id=${encodeURIComponent(torrentId)}&file_id=${encodeURIComponent(fileId)}&zip_link=false`,
+    { headers: auth },
+    timeoutMs,
+    'TorBox download'
+  );
+  if (link && link.success === false) throw new Error(link.detail || link.error || 'download failed');
+  const url = typeof (link && link.data) === 'string' ? link.data : (link && link.data && link.data.link);
+  if (!url) throw new Error('TorBox: no download URL');
+  return url;
+}
+
+/* ------------------------------------------------------------------ *
+ * Premiumize
+ * ------------------------------------------------------------------ */
+
+async function resolvePremiumize({ apiKey, infoHash, fileIdx, filename, timeoutMs }) {
+  const magnet = magnetFor(infoHash, filename);
+  const json = await fetchJson(
+    `https://www.premiumize.me/api/transfer/directdl?apikey=${encodeURIComponent(apiKey)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ src: magnet }).toString()
+    },
+    timeoutMs,
+    'Premiumize'
+  );
+  if (json && json.status && json.status !== 'success') throw new Error(`Premiumize: ${json.message || 'error'}`);
+  const content = Array.isArray(json && json.content) ? json.content : [];
+  if (!content.length) throw new Error('Premiumize: no content');
+  const chosen = content[fileIdx != null && content[fileIdx] ? fileIdx : largestFileIndex(content.map((entry) => ({ size: entry.size, name: entry.path })))] || content[0];
+  if (!chosen || !chosen.link) throw new Error('Premiumize: no link');
+  return chosen.link;
+}
+
+/* ------------------------------------------------------------------ *
+ * Debrid-Link
+ * ------------------------------------------------------------------ */
+
+async function resolveDebridLink({ apiKey, infoHash, fileIdx, filename, timeoutMs }) {
+  const base = 'https://debrid-link.com/api/v2';
+  const auth = { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' };
+  const magnet = magnetFor(infoHash, filename);
+
+  const added = await fetchJson(`${base}/seedbox/add`, {
+    method: 'POST',
+    headers: auth,
+    body: JSON.stringify({ url: magnet, wait: false })
+  }, timeoutMs, 'Debrid-Link add');
+  if (added && added.success === false) throw new Error(`Debrid-Link add: ${added.error || 'error'}`);
+  const id = added && added.value && added.value.id;
+  if (!id) throw new Error('Debrid-Link: no id');
+
+  const ready = await pollUntil(async () => {
+    const json = await fetchJson(`${base}/seedbox/${encodeURIComponent(id)}`, { headers: auth }, timeoutMs, 'Debrid-Link info');
+    if (json && json.success === false) throw new Error(`Debrid-Link info: ${json.error || 'error'}`);
+    const value = json && json.value;
+    if (!value) return null;
+    const percent = Number(value.downloadPercent);
+    const files = Array.isArray(value.files) ? value.files : [];
+    if (percent >= 100 || (files.length && files.some((file) => file && file.downloadUrl))) return value;
+    return null;
+  }, { timeoutMs, label: 'Debrid-Link download' });
+
+  const files = Array.isArray(ready.files) ? ready.files : [];
+  const chosen = files[fileIdx != null && files[fileIdx] ? fileIdx : largestFileIndex(files.map((file) => ({ size: file.size, name: file.name })))] || files[0];
+  const url = chosen && chosen.downloadUrl;
+  if (!url) throw new Error('Debrid-Link: no download URL');
+  return url;
+}
+
+/* ------------------------------------------------------------------ *
+ * Offcloud
+ * ------------------------------------------------------------------ */
+
+async function resolveOffcloud({ apiKey, infoHash, fileIdx, filename, timeoutMs }) {
+  const magnet = magnetFor(infoHash, filename);
+  const added = await fetchJson(`https://offcloud.com/api/cloud?key=${encodeURIComponent(apiKey)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: magnet })
+  }, timeoutMs, 'Offcloud add');
+  const requestId = added && (added.requestId || added.request_id || added.id);
+  if (!requestId) throw new Error('Offcloud: no request id');
+
+  const ready = await pollUntil(async () => {
+    const json = await fetchJson(
+      `https://offcloud.com/api/cloud/status/${encodeURIComponent(requestId)}?key=${encodeURIComponent(apiKey)}`,
+      {},
+      timeoutMs,
+      'Offcloud status'
+    );
+    if (!json) return null;
+    const status = String(json.status || '').toLowerCase();
+    if (json.url || (Array.isArray(json.links) && json.links.length)) return json;
+    if (status === 'downloaded' || status === 'complete' || status === 'completed') return json;
+    if (status === 'error' || status === 'failed') throw new Error('Offcloud: download failed');
+    return null;
+  }, { timeoutMs, label: 'Offcloud download' });
+
+  const links = Array.isArray(ready.links) ? ready.links : [];
+  const url = links[fileIdx != null && links[fileIdx] ? fileIdx : 0] || links[0] || ready.url;
+  if (!url) throw new Error('Offcloud: no download URL');
+  return url;
+}
+
+/* ------------------------------------------------------------------ *
+ * Public entry point
+ * ------------------------------------------------------------------ */
+
+const RESOLVERS = {
+  realdebrid: resolveRealDebrid,
+  alldebrid: resolveAllDebrid,
+  torbox: resolveTorBox,
+  premiumize: resolvePremiumize,
+  debridlink: resolveDebridLink,
+  offcloud: resolveOffcloud
+};
+
+export function supportsResolve(serviceId) {
+  return typeof RESOLVERS[serviceId] === 'function';
+}
+
+export async function resolveDebridStream({ serviceId, apiKey, infoHash, fileIdx, filename, timeoutMs }) {
+  const hash = String(infoHash || '').toLowerCase();
+  if (!supportsResolve(serviceId)) throw new Error(`Unsupported debrid service: ${serviceId}`);
+  if (!apiKey) throw new Error('Missing debrid API key');
+  if (!isHash(hash)) throw new Error('Invalid infoHash');
+
+  const idx = Number.isInteger(fileIdx) && fileIdx >= 0 ? fileIdx : null;
+  const cacheKey = `${serviceId}:${keyHash(apiKey)}:${hash}:${idx == null ? 'null' : idx}`;
+  const cached = cacheGet(resolveCache, cacheKey);
+  if (cached) {
+    if (cached.error) throw new Error(cached.error);
+    return cached.url;
+  }
+
+  const budget = Math.max(5000, Math.min(Number(timeoutMs) || 20000, 60000));
+  try {
+    const url = await RESOLVERS[serviceId]({
+      apiKey,
+      infoHash: hash,
+      fileIdx: idx,
+      filename,
+      timeoutMs: budget
+    });
+    if (!url) throw new Error('Resolver returned no URL');
+    cacheSet(resolveCache, cacheKey, { url }, RESOLVE_TTL);
+    return url;
+  } catch (err) {
+    const message = err && err.message ? err.message : String(err);
+    cacheSet(resolveCache, cacheKey, { error: message }, NEG_TTL);
+    throw new Error(message);
+  }
+}
+
+export function __resetResolveCacheForTests() {
+  resolveCache.clear();
+}

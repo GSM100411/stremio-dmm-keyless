@@ -11,6 +11,7 @@ import {
   mergeItems
 } from './dmm-keyless.js';
 import { DEBRID_SERVICES, checkCacheForHashes } from './debrid.js';
+import { resolveDebridStream, supportsResolve } from './resolve.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -403,13 +404,18 @@ function passesFilters(item, config, excludeRegexes, languageRegexes) {
 function sortItems(items, config) {
   const mode = config.sorting.mode;
   const cached = (item) => (isCached(item, config) ? 1 : 0);
+  const rank = (item) => resolutionRank(extractMeta(item.searchText || item.title || '').resolution) || 0;
 
   return [...items].sort((a, b) => {
     switch (mode) {
+      case 'cache-resolution':
+        return cached(b) - cached(a) || rank(b) - rank(a) || b.seeders - a.seeders || b.sizeBytes - a.sizeBytes;
       case 'cache-seeders':
         return cached(b) - cached(a) || b.seeders - a.seeders || b.sizeBytes - a.sizeBytes;
       case 'cache-size':
         return cached(b) - cached(a) || b.sizeBytes - a.sizeBytes || b.seeders - a.seeders;
+      case 'resolution-cache':
+        return rank(b) - rank(a) || cached(b) - cached(a) || b.seeders - a.seeders || b.sizeBytes - a.sizeBytes;
       case 'seeders':
         return b.seeders - a.seeders || b.sizeBytes - a.sizeBytes;
       case 'size':
@@ -426,69 +432,84 @@ function cacheBadges(item, config) {
   if (config.display.showCacheIndicator) {
     for (const id of item.cachedBy || []) {
       const definition = DEBRID_SERVICES[id];
-      if (definition) badges.push(definition.badge);
+      if (definition) badges.push(`${definition.icon || ''} ${definition.badge}`.trim());
     }
     // No keys configured (or every check failed): keep the generic free-addon indicator.
     if (!badges.length && item.freeCached && (!config._hasDebridKeys || config._cacheCheckFailed)) {
-      badges.push('✓');
+      badges.push('✅');
     }
   }
 
   if (!badges.length && config.display.showUncachedIndicator && !isCached(item, config)) {
-    badges.push('P2P');
+    badges.push('🌐 P2P');
   }
 
   return badges.length ? [...new Set(badges)].join(' • ') : null;
 }
 
-function buildName(item, config, meta, rich) {
+function buildName(item, config, meta) {
   const display = config.display;
   const parts = [];
-
-  if (display.showResolution && meta.resolution) parts.push(meta.resolution);
-  if (display.showSourceQuality && meta.sourceQuality) parts.push(meta.sourceQuality);
-  if (display.showCodec && meta.codec) parts.push(meta.codec);
-  if (display.showHdr && rich.hdr) parts.push(rich.hdr);
-  if (display.showSize && item.formattedSize) parts.push(item.formattedSize);
-  if (display.showSeeders) parts.push(`S:${item.seeders}`);
 
   const badges = cacheBadges(item, config);
   if (badges) parts.push(badges);
 
+  if (display.showResolution && meta.resolution) parts.push(`🎬 ${meta.resolution}`);
+  if (display.showSourceQuality && meta.sourceQuality) parts.push(`💿 ${meta.sourceQuality}`);
+
   return parts.length ? parts.join(' | ') : 'DMM';
 }
 
-function buildTitle(item, config, rich) {
+function buildTitle(item, config, rich, meta, playService) {
   const display = config.display;
   const lines = [];
 
-  if (item.title) lines.push(item.title);
-
   const details = [];
-  if (display.showAudioLanguages && rich.languages.length) details.push(`Audio: ${rich.languages.join('/')}`);
+  if (display.showCodec && meta.codec) details.push(`🎞️ ${meta.codec}`);
+  if (display.showHdr && rich.hdr) details.push(`✨ ${rich.hdr}`);
+  if (display.showSize && item.formattedSize) details.push(`💾 ${item.formattedSize}`);
+  if (display.showSeeders) details.push(`🌱 ${item.seeders}`);
+  if (details.length) lines.push(details.join(' • '));
+
+  const audio = [];
+  if (display.showAudioLanguages && rich.languages.length) audio.push(`🔊 Audio: ${rich.languages.join('/')}`);
   if (display.showSubtitles && rich.subtitles.present) {
-    details.push(rich.subtitles.languages.length ? `Subs: ${rich.subtitles.languages.join('/')}` : 'Subs');
+    audio.push(`💬 Subs: ${rich.subtitles.languages.length ? rich.subtitles.languages.join('/') : 'yes'}`);
   }
-  if (display.showAudioFormat && rich.audio) details.push(rich.audio);
-  if (display.showDuration && rich.duration) details.push(rich.duration);
-  if (display.showPackInfo && rich.pack) details.push(rich.pack);
-  if (details.length) lines.push(details.join(' | '));
+  if (display.showAudioFormat && rich.audio) audio.push(`🎧 ${rich.audio}`);
+  if (display.showDuration && rich.duration) audio.push(`⏱️ ${rich.duration}`);
+  if (audio.length) lines.push(audio.join(' • '));
 
-  if (display.showFilename && item.filename && !(item.title || '').includes(item.filename)) {
-    lines.push(item.filename);
+  const footer = [];
+  if (display.showPackInfo && rich.pack) footer.push(`📁 ${rich.pack}`);
+  if (display.showFilename && (item.filename || item.title)) footer.push(`📄 ${item.filename || item.title}`);
+  if (playService) {
+    const definition = DEBRID_SERVICES[playService];
+    footer.push(`▶️ ${definition ? definition.label : playService}`);
   }
+  if (footer.length) lines.push(footer.join(' • '));
 
-  return lines.filter(Boolean).join('\n') || 'DMM';
+  return lines.filter(Boolean).join('\n') || item.title || 'DMM';
 }
 
-function makeStream(item, config) {
+function choosePlayService(item, config) {
+  const map = config._debridMap || {};
+  for (const id of item.cachedBy || []) {
+    const entry = map[id];
+    if (entry && entry.apiKey && supportsResolve(id)) return id;
+  }
+  return null;
+}
+
+function makeStream(item, config, baseUrl) {
   const text = item.searchText || item.title || '';
   const meta = extractMeta(text);
   const rich = extractRichMeta(text);
+  const playService = choosePlayService(item, config);
 
   const stream = {
-    name: buildName(item, config, meta, rich),
-    title: buildTitle(item, config, rich),
+    name: buildName(item, config, meta),
+    title: buildTitle(item, config, rich, meta, playService),
     behaviorHints: {
       bingeGroup: `dmm|${item.infoHash}|${item.fileIdx == null ? '' : item.fileIdx}`,
       filename: item.filename || item.title,
@@ -496,7 +517,11 @@ function makeStream(item, config) {
     }
   };
 
-  if (item.infoHash) {
+  if (playService) {
+    const entry = config._debridMap[playService];
+    const token = Buffer.from(JSON.stringify({ s: playService, k: entry.apiKey })).toString('base64url');
+    stream.url = `${baseUrl}/play/${token}/${item.infoHash}/${item.fileIdx == null ? 'null' : item.fileIdx}`;
+  } else if (item.infoHash) {
     stream.infoHash = item.infoHash;
     if (item.fileIdx != null) stream.fileIdx = item.fileIdx;
   } else if (item.magnetUrl) {
@@ -683,8 +708,10 @@ function makeConfigureHtml(configParam, baseUrl) {
         <div>
           <label for="sortMode">Sort Mode</label>
           <select id="sortMode" name="sorting.mode">
+            <option value="cache-resolution" ${config.sorting.mode === 'cache-resolution' ? 'selected' : ''}>Cache first, then Resolution ↓</option>
             <option value="cache-seeders" ${config.sorting.mode === 'cache-seeders' ? 'selected' : ''}>Cache first, then Seeders ↓</option>
             <option value="cache-size" ${config.sorting.mode === 'cache-size' ? 'selected' : ''}>Cache first, then Size ↓</option>
+            <option value="resolution-cache" ${config.sorting.mode === 'resolution-cache' ? 'selected' : ''}>Resolution first, then Cache &amp; Seeders</option>
             <option value="seeders" ${config.sorting.mode === 'seeders' ? 'selected' : ''}>Seeders ↓</option>
             <option value="size" ${config.sorting.mode === 'size' ? 'selected' : ''}>File Size ↓</option>
           </select>
@@ -699,7 +726,7 @@ function makeConfigureHtml(configParam, baseUrl) {
 
     <div class="card">
       <h2>☁️ Debrid Services &amp; API Keys</h2>
-      <p class="hint">Add one or more API keys to verify instant availability per service. Badges show exactly where each stream is cached (RD+, AD+, TB+...).</p>
+      <p class="hint">Add one or more API keys to verify instant availability per service. Badges show exactly where each stream is cached (⚡ RD+, ☁️ AD+, 📦 TB+...). Cached streams are played through a short-lived <code>/play</code> redirect that resolves a direct debrid URL server-side.</p>
       ${serviceRows}
       <div class="toggle-group" style="margin-top: 12px;">
         <label><input type="checkbox" name="debrid.hideUncached" ${config.debrid.hideUncached ? 'checked' : ''}><span>Hide uncached streams (cached only)</span></label>
@@ -922,6 +949,51 @@ app.get('/:config/configure', (req, res) => {
   res.send(makeConfigureHtml(req.params.config, getBaseUrl(req)));
 });
 
+app.get('/play/:token/:hash/:fileIdx', async (req, res) => {
+  res.set({
+    'Access-Control-Allow-Origin': '*',
+    'Cache-Control': 'no-store'
+  });
+
+  const { token, hash, fileIdx } = req.params;
+
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(token, 'base64url').toString('utf-8'));
+  } catch {
+    return res.status(400).send('Invalid playback token');
+  }
+
+  const serviceId = payload && payload.s;
+  const apiKey = payload && payload.k;
+  const definition = DEBRID_SERVICES[serviceId];
+  if (!definition || !supportsResolve(serviceId) || !apiKey) {
+    return res.status(400).send('Unsupported debrid service');
+  }
+  if (!/^[0-9a-f]{40}$/i.test(hash)) {
+    return res.status(400).send('Invalid infoHash');
+  }
+
+  const parsedIdx = fileIdx === 'null' || fileIdx === '' ? null : Number.parseInt(fileIdx, 10);
+  const timeoutMs = Number(process.env.RESOLVE_TIMEOUT_MS) || 20000;
+
+  try {
+    const url = await resolveDebridStream({
+      serviceId,
+      apiKey,
+      infoHash: hash,
+      fileIdx: Number.isInteger(parsedIdx) ? parsedIdx : null,
+      filename: typeof req.query.filename === 'string' ? req.query.filename : '',
+      timeoutMs
+    });
+    res.redirect(302, url);
+  } catch (err) {
+    const message = err && err.message ? err.message : String(err);
+    console.error(`[play] ${serviceId}/${hash}/${fileIdx}: ${message}`);
+    res.status(502).send(`Could not resolve this stream via ${definition.label}: ${message}`);
+  }
+});
+
 async function handleStreamRequest(req, res, config, configParam) {
   const startedAt = Date.now();
   res.set({
@@ -943,11 +1015,16 @@ async function handleStreamRequest(req, res, config, configParam) {
     }
 
     const timeoutMs = Math.min(Math.max(Number(config.filters.timeoutMs) || 7000, 2000), 15000);
+    const baseUrl = getBaseUrl(req);
     const enabledServices = getEnabledDebridServices(config);
     const checkableServices = enabledServices.filter(
       (service) => service.service.supportsCheck !== false && typeof service.service.check === 'function'
     );
     config._hasDebridKeys = checkableServices.length > 0;
+    config._configuredServiceIds = enabledServices.map((service) => service.id);
+    config._debridMap = Object.fromEntries(
+      enabledServices.map((service) => [service.id, { apiKey: service.apiKey, service: service.service }])
+    );
     const limit = resolveLimit(config.sorting.limit);
 
     console.log(`[stream] ${label} ${type}/${id} timeout=${timeoutMs}ms sort=${config.sorting.mode} limit=${limit == null ? 'unlimited' : limit} hideUncached=${config.debrid.hideUncached} keys=[${checkableServices.map((service) => service.id).join(',')}]`);
@@ -988,16 +1065,21 @@ async function handleStreamRequest(req, res, config, configParam) {
     const cacheCheckFailed = checkableServices.length > 0
       && checkedServices.length > 0
       && checkedServices.every((service) => service.error);
-    const rdConfigured = checkableServices.some((service) => service.id === 'realdebrid');
-    const rdError = checkedServices.some((service) => service.id === 'realdebrid' && service.error);
-    const rdFallback = rdConfigured && (cacheCheckFailed || rdError);
+    const failedServiceIds = new Set(
+      checkedServices.filter((service) => service.error).map((service) => service.id)
+    );
     config._cacheCheckFailed = cacheCheckFailed;
 
     for (const item of merged) {
       const services = cacheMap.get(item.infoHash);
       item.cachedBy = services ? [...services] : [];
-      if (rdFallback && item.freeCached && item.freeCachedService === 'realdebrid' && !item.cachedBy.includes('realdebrid')) {
-        item.cachedBy.push('realdebrid');
+      // Per-service fallback: when a check is unavailable, trust the free addon
+      // signal for that exact service so playback resolution can still be tried.
+      if (item.freeCached && item.freeCachedService && config._debridMap[item.freeCachedService]) {
+        const id = item.freeCachedService;
+        if (!item.cachedBy.includes(id) && (cacheCheckFailed || failedServiceIds.has(id))) {
+          item.cachedBy.push(id);
+        }
       }
     }
 
@@ -1010,7 +1092,7 @@ async function handleStreamRequest(req, res, config, configParam) {
     const filteredCount = filtered.length;
     if (limit != null) filtered = filtered.slice(0, limit);
 
-    const streams = filtered.map((item) => makeStream(item, config));
+    const streams = filtered.map((item) => makeStream(item, config, baseUrl));
 
     const cacheSummary = checkedServices
       .map((service) => (service.error ? `${service.id}:err(${service.error})` : `${service.id}:${service.cached}`))

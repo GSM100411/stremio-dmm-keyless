@@ -15,11 +15,13 @@ This addon replicates the "keyless" approach from the TorrentRSS Android app:
 
 - ✅ **No paid API key needed** - uses free Torrentio/Peerflix addons
 - ✅ **Movies & Series support** - both types work
+- ✅ **Real Debrid playback resolution** - cached streams play through a server-side `/play` redirect that resolves a direct provider URL (Real-Debrid, AllDebrid, TorBox, Premiumize, Debrid-Link, Offcloud); uncached streams fall back to `infoHash` + `fileIdx` (P2P)
+- ✅ **Readable emoji lines** - `name` shows badge, resolution and source; `title` shows codec/HDR/size/seeders, audio/subs, then pack/filename/provider
 - ✅ **Rich metadata display** - resolution, source, codec, HDR/DV, audio format, audio languages, subtitles, size, duration, pack/multi-file
-- ✅ **Multi-debrid cache badges** - `RD+`, `AD+`, `TB+`, `PM+`, `DL+`, `OC+` per stream when API keys are configured
-- ✅ **Generic cache indicator** - shows `✓` from the free addons when no key is set
+- ✅ **Multi-debrid cache badges** - `⚡ RD+`, `☁️ AD+`, `📦 TB+`, `💠 PM+`, `🔗 DL+`, `🌥️ OC+` per stream when API keys are configured
+- ✅ **Generic cache indicator** - shows `✅` from the free addons when no key is set
 - ✅ **Merged results** - combines Torrentio + Peerflix, deduplicates by infoHash
-- ✅ **Configurable sorting & limits** - cache/seeders/size; leave Max streams empty for unlimited
+- ✅ **Configurable sorting & limits** - cache/resolution/seeders/size modes; leave Max streams empty for unlimited
 - ✅ **Correct `hideUncached`** - unchecked keeps cached **and** uncached (P2P) streams
 - ✅ **Season/Episode support** - for series (e.g., `tt0944947:1:1`)
 
@@ -56,6 +58,29 @@ When keys are present the addon checks instant availability per infoHash (short-
 
 > ⚠️ API keys are stored inside the manifest URL. Keep the URL private and do not share it.
 
+### Playback resolution
+
+When a stream is confirmed cached by one of your configured services, the addon emits a playback URL like:
+
+```
+https://your-addon/play/<token>/<infoHash>/<fileIdx>
+```
+
+The `token` is a Base64URL payload containing only the service id and that service's API key. When Stremio opens the URL, the server resolves the torrent (add → select file → poll until ready → unlock) and answers with a `302` redirect to the provider's direct download URL. Resolved URLs are cached in memory for 45 minutes.
+
+If no key is configured, or the stream is not confirmed cached, the addon keeps using the classic `infoHash` + `fileIdx` fields so Stremio can play it as P2P. If resolution fails at play time the route returns `502` with a readable message instead of silently falling back to a third party.
+
+> The playback token contains your API key. Treat generated stream URLs as private, and note that anyone holding one can use the key until the token is rotated (change the key / manifest URL).
+
+### Sort modes
+
+- **Cache first, then Resolution** (`cache-resolution`) - cached streams first, then 4K → 1080p → 720p, then seeders.
+- **Cache first, then Seeders** (`cache-seeders`, default) - cached first, then most seeders.
+- **Cache first, then Size** (`cache-size`) - cached first, then largest file.
+- **Resolution first, then Cache & Seeders** (`resolution-cache`) - highest resolution first, then cached, then seeders.
+- **Seeders** (`seeders`) - most seeders first.
+- **File Size** (`size`) - largest file first.
+
 ### `hideUncached`
 
 - **Unchecked (default):** returns cached **and** uncached/P2P streams.
@@ -76,6 +101,7 @@ Leave the field empty (or `0` / `null`) to return every filtered result. A posit
 | `GET /stream/movie/{imdbId}.json` | Movie streams (e.g., `tt0111161`) |
 | `GET /stream/series/{imdbId}:{season}:{episode}.json` | Series episode streams |
 | `GET /:config/stream/{type}/{id}.json` | Configured streams |
+| `GET /play/{token}/{infoHash}/{fileIdx}` | Resolve a cached stream and `302` redirect to the debrid direct URL (`fileIdx` may be `null`) |
 | `GET /meta/{type}/{id}.json` | Basic metadata (returns null - Stremio uses TMDB) |
 
 ## Usage Examples
@@ -87,9 +113,14 @@ Leave the field empty (or `0` / `null`) to return every filtered result. A posit
 ## Stream Format
 
 Each stream includes:
-- `name`: compact line, e.g. `2160p | REMUX | DV | HDR10 | 6.4 GB | S:184 | RD+`
-- `title`: release title, then rich details (`Audio: EN/FR | Subs: EN/FR | DTS-HD MA 5.1 | 2h 22m`), then filename
-- `infoHash` + `fileIdx`: torrent hash and file index (Torrentio-style)
+- `name`: badge, resolution and source, e.g. `⚡ RD+ | 🎬 2160p | 💿 REMUX`
+- `title`: up to three structured lines, e.g.
+  ```
+  🎞️ x265/HEVC • ✨ DV | HDR10 • 💾 54.3 GB • 🌱 184
+  🔊 Audio: EN/FR • 💬 Subs: EN/FR • 🎧 DTS-HD MA 5.1 • ⏱️ 2h 22m
+  📁 S01-S08 • 📄 release.mkv • ▶️ Real-Debrid
+  ```
+- `url` **or** `infoHash` + `fileIdx`: a `/play/...` resolution URL for confirmed cached streams, otherwise the torrent hash and file index (Torrentio-style) for P2P playback
 - `behaviorHints`: `bingeGroup`, `filename`, `notWebReady=true`
 
 ## Deployment
@@ -114,13 +145,15 @@ docker run -p 7000:7000 stremio-dmm-keyless
 ### Environment Variables
 
 - `PORT` - Server port (default: 7000)
+- `RESOLVE_TIMEOUT_MS` - Max time spent resolving a `/play` URL (default: 20000)
 
 ## Limitations
 
 - No DMM Torznab API features (requires sponsor key)
 - Relies on Torrentio/Peerflix uptime
 - Debrid cache checks depend on each provider's public API; Real-Debrid/AllDebrid may restrict instant availability and the addon then falls back to the free addon signal
-- Highway has no automatic cache-check endpoint (key can be stored but no `HW+` badge)
+- Playback resolution depends on the provider's API and on the stream actually being cached; if the torrent needs downloading, the `/play` route waits until the timeout and then returns `502`
+- Highway has no automatic cache-check endpoint and no playback resolver (key can be stored but there is no `HW+` badge or `/play` URL)
 - Metadata fetched from TMDB by Stremio, not DMM
 
 ## Credits

@@ -261,13 +261,13 @@ async function checkOffcloud(hashes, apiKey, timeoutMs) {
 }
 
 export const DEBRID_SERVICES = {
-  realdebrid: { id: 'realdebrid', label: 'Real-Debrid', badge: 'RD+', supportsCheck: true, check: checkRealDebrid },
-  alldebrid: { id: 'alldebrid', label: 'AllDebrid', badge: 'AD+', supportsCheck: true, check: checkAllDebrid },
-  torbox: { id: 'torbox', label: 'TorBox', badge: 'TB+', supportsCheck: true, check: checkTorBox },
-  premiumize: { id: 'premiumize', label: 'Premiumize', badge: 'PM+', supportsCheck: true, check: checkPremiumize },
-  debridlink: { id: 'debridlink', label: 'Debrid-Link', badge: 'DL+', supportsCheck: true, check: checkDebridLink },
-  offcloud: { id: 'offcloud', label: 'Offcloud', badge: 'OC+', supportsCheck: true, check: checkOffcloud },
-  highway: { id: 'highway', label: 'Highway', badge: 'HW+', supportsCheck: false, check: null }
+  realdebrid: { id: 'realdebrid', label: 'Real-Debrid', badge: 'RD+', icon: '⚡', supportsCheck: true, supportsResolve: true, check: checkRealDebrid },
+  alldebrid: { id: 'alldebrid', label: 'AllDebrid', badge: 'AD+', icon: '☁️', supportsCheck: true, supportsResolve: true, check: checkAllDebrid },
+  torbox: { id: 'torbox', label: 'TorBox', badge: 'TB+', icon: '📦', supportsCheck: true, supportsResolve: true, check: checkTorBox },
+  premiumize: { id: 'premiumize', label: 'Premiumize', badge: 'PM+', icon: '💠', supportsCheck: true, supportsResolve: true, check: checkPremiumize },
+  debridlink: { id: 'debridlink', label: 'Debrid-Link', badge: 'DL+', icon: '🔗', supportsCheck: true, supportsResolve: true, check: checkDebridLink },
+  offcloud: { id: 'offcloud', label: 'Offcloud', badge: 'OC+', icon: '🌥️', supportsCheck: true, supportsResolve: true, check: checkOffcloud },
+  highway: { id: 'highway', label: 'Highway', badge: 'HW+', icon: '🛣️', supportsCheck: false, supportsResolve: false, check: null }
 };
 
 /* ------------------------------------------------------------------ *

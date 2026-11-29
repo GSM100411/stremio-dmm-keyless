@@ -1,8 +1,8 @@
 {
   "id": "org.stremio.dmm.keyless",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "name": "DMM Keyless (Debrid Media Manager)",
-  "description": "Access DMM results via free addons (Torrentio, Peerflix) with multi-debrid cache badges",
+  "description": "Access DMM results via free addons (Torrentio, Peerflix) with multi-debrid cache badges and server-side playback resolution",
   "logo": "https://debridmediamanager.com/favicon.ico",
   "background": "https://debridmediamanager.com/banner.png",
   "types": ["movie", "series"],
