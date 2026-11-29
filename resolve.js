@@ -51,6 +51,7 @@ async function fetchJson(url, options, timeoutMs, label) {
     const res = await fetch(url, { ...options, signal: controller.signal });
     if (res.status === 401 || res.status === 403) throw new Error(`${label} rejected (${res.status})`);
     if (res.status === 404) throw new Error(`${label} not found (404)`);
+    if (res.status === 451) throw new Error(`${label} unavailable for legal reasons (451)`);
     if (!res.ok) throw new Error(`${label} HTTP ${res.status}`);
     const text = await res.text();
     if (!text) return {};
@@ -128,7 +129,15 @@ async function resolveRealDebrid({ apiKey, infoHash, fileIdx, filename, timeoutM
       torrentId = added && added.id;
     } catch (err) {
       // The torrent may already be in the account but outside the first page.
-      if (!/already|exist|duplicate|400/i.test(err.message || '')) throw err;
+      const msg = err && err.message ? err.message : String(err);
+      if (!/already|exist|duplicate|400/i.test(msg)) {
+        // Check for 451 (unavailable for legal reasons) - provide more context
+        if (msg.includes('451')) {
+          console.error('[RD] HTTP 451: Content unavailable for legal reasons (blocked/geo-restricted)');
+          throw new Error('Real-Debrid: content unavailable for legal reasons (451) - likely geo-blocked or DMCA');
+        }
+        throw err;
+      }
       const retryList = await fetchJson(`${base}/torrents?limit=100`, { headers: auth }, timeoutMs, 'Real-Debrid list');
       const found = Array.isArray(retryList)
         ? retryList.find((torrent) => String(torrent.hash || '').toLowerCase() === infoHash)
@@ -159,7 +168,12 @@ async function resolveRealDebrid({ apiKey, infoHash, fileIdx, filename, timeoutM
     const current = await fetchJson(`${base}/torrents/info/${torrentId}`, { headers: auth }, timeoutMs, 'Real-Debrid info');
     if (!current) return null;
     if (current.status === 'error' || current.status === 'magnet_error' || current.status === 'virus' || current.status === 'dead') {
-      throw new Error(`Real-Debrid: torrent ${current.status}`);
+      const msg = `Real-Debrid: torrent ${current.status}`;
+      // Check if this is a 451-related issue
+      if (current.status === 'error' && (current.error_code === 451 || (current.error && current.error.includes('451')))) {
+        throw new Error('Real-Debrid: content unavailable for legal reasons (451) - likely geo-blocked or DMCA');
+      }
+      throw new Error(msg);
     }
     if (current.status === 'waiting_files_selection') {
       const files = current.files || [];

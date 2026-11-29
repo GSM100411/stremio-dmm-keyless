@@ -1166,7 +1166,14 @@ let payload;
   } catch (err) {
     const message = err && err.message ? err.message : String(err);
     console.error(`[play] ${serviceId}/${hash}/${fileIdx}: ${message}`);
-    res.status(502).send(`Could not resolve this stream via ${definition.label}: ${message}`);
+    // Provide specific error for 451
+    let status = 502;
+    let responseMsg = `Could not resolve this stream via ${definition.label}: ${message}`;
+    if (message.includes('451') || message.includes('unavailable for legal reasons')) {
+      status = 451;
+      responseMsg = `Stream unavailable for legal reasons (451) - content blocked by ${definition.label}`;
+    }
+    res.status(status).send(responseMsg);
   }
 });
 
