@@ -1,6 +1,13 @@
 import fetch from 'node-fetch';
 import { createHash } from 'crypto';
 
+// Mask API keys in logs - show only last 4 chars
+function maskApiKey(key) {
+  if (!key) return 'undefined';
+  const s = String(key);
+  return s.length > 4 ? '****' + s.slice(-4) : '****';
+}
+
 const RESOLVE_TTL = 45 * 60 * 1000;
 const NEG_TTL = 20 * 1000;
 const MEM_LIMIT = 5000;
@@ -44,28 +51,53 @@ function isHash(value) {
   return /^[0-9a-f]{40}$/i.test(String(value || ''));
 }
 
-async function fetchJson(url, options, timeoutMs, label) {
+async function fetchJson(url, options, timeoutMs, label, maxRetries = 2) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(1000, timeoutMs));
-  try {
-    const res = await fetch(url, { ...options, signal: controller.signal });
-    if (res.status === 401 || res.status === 403) throw new Error(`${label} rejected (${res.status})`);
-    if (res.status === 404) throw new Error(`${label} not found (404)`);
-    if (res.status === 451) throw new Error(`${label} unavailable for legal reasons (451)`);
-    if (!res.ok) throw new Error(`${label} HTTP ${res.status}`);
-    const text = await res.text();
-    if (!text) return {};
+  let lastError = null;
+  
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      return JSON.parse(text);
-    } catch {
-      throw new Error(`${label} returned invalid JSON`);
+      const res = await fetch(url, { ...options, signal: controller.signal });
+      if (res.status === 401 || res.status === 403) throw new Error(`${label} rejected (${res.status})`);
+      if (res.status === 404) throw new Error(`${label} not found (404)`);
+      if (res.status === 451) throw new Error(`${label} unavailable for legal reasons (451)`);
+      if (res.status === 429) {
+        const retryAfter = res.headers.get('Retry-After');
+        const waitMs = retryAfter ? Math.min(parseInt(retryAfter) * 1000, 10000) : 1000 * (attempt + 1);
+        if (attempt < maxRetries) {
+          console.log(`[${label}] Rate limited (429), waiting ${waitMs}ms before retry (attempt ${attempt + 1}/${maxRetries + 1})`);
+          await new Promise(r => setTimeout(r, waitMs));
+          continue;
+        }
+        throw new Error(`${label} rate limited (429)`);
+      }
+      if (!res.ok) throw new Error(`${label} HTTP ${res.status}`);
+      const text = await res.text();
+      if (!text) return {};
+      try {
+        return JSON.parse(text);
+      } catch {
+        throw new Error(`${label} returned invalid JSON`);
+      }
+    } catch (err) {
+      lastError = err;
+      if (err.name === 'AbortError') throw new Error(`${label} timeout (${timeoutMs}ms)`);
+      // Don't retry on non-429 errors
+      if (!err.message.includes('429') && !err.message.includes('rate limit')) {
+        throw err;
+      }
+      // For 429, continue to retry if attempts left
+      if (attempt < maxRetries) {
+        const waitMs = 1000 * (attempt + 1);
+        console.log(`[${label}] Rate limited (429), waiting ${waitMs}ms before retry (attempt ${attempt + 1}/${maxRetries + 1})`);
+        await new Promise(r => setTimeout(r, waitMs));
+        continue;
+      }
+      throw err;
     }
-  } catch (err) {
-    if (err.name === 'AbortError') throw new Error(`${label} timeout (${timeoutMs}ms)`);
-    throw err;
-  } finally {
-    clearTimeout(timer);
   }
+  throw lastError;
 }
 
 async function pollUntil(fn, { timeoutMs, intervalMs = 1500, label }) {
@@ -455,6 +487,9 @@ export function supportsResolve(serviceId) {
   return typeof RESOLVERS[serviceId] === 'function';
 }
 
+// In-flight deduplication map: cacheKey -> Promise<url>
+const inFlightMap = new Map();
+
 export async function resolveDebridStream({ serviceId, apiKey, infoHash, fileIdx, filename, timeoutMs }) {
   const hash = String(infoHash || '').toLowerCase();
   if (!supportsResolve(serviceId)) throw new Error(`Unsupported debrid service: ${serviceId}`);
@@ -463,32 +498,72 @@ export async function resolveDebridStream({ serviceId, apiKey, infoHash, fileIdx
 
   const idx = Number.isInteger(fileIdx) && fileIdx >= 0 ? fileIdx : null;
   const cacheKey = `${serviceId}:${keyHash(apiKey)}:${hash}:${idx == null ? 'null' : idx}`;
+  
+  // Check cache first (only positive cache - successful URLs)
   const cached = cacheGet(resolveCache, cacheKey);
   if (cached) {
     console.log(`[resolve] Cache HIT for ${serviceId}/${hash}/${idx}`);
-    if (cached.error) throw new Error(cached.error);
-    return cached.url;
+    return cached;
   }
-  console.log(`[resolve] Cache MISS for ${serviceId}/${hash}/${idx}, resolving...`);
-
-  const budget = Math.max(5000, Math.min(Number(timeoutMs) || 20000, 60000));
+  
+  // Check for in-flight request (deduplication)
+  if (inFlightMap.has(cacheKey)) {
+    console.log(`[resolve] In-flight request found for ${serviceId}/${hash}/${idx}, waiting...`);
+    return inFlightMap.get(cacheKey);
+  }
+  
+  console.log(`[resolve] Cache MISS for ${serviceId}/${hash}/${idx}, resolving... (apiKey: ${maskApiKey(apiKey)})`);
+  
+  // Create in-flight promise
+  const inFlightPromise = (async () => {
+    const budget = Math.max(5000, Math.min(Number(timeoutMs) || 20000, 60000));
+    let lastError = null;
+    const maxRetries = 2; // Retry once on 429
+    
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        const url = await RESOLVERS[serviceId]({
+          apiKey,
+          infoHash: hash,
+          fileIdx: idx,
+          filename,
+          timeoutMs: budget
+        });
+        if (!url) throw new Error('Resolver returned no URL');
+        
+        // Only cache successful URLs (positive cache)
+        cacheSet(resolveCache, cacheKey, url, RESOLVE_TTL);
+        console.log(`[resolve] Resolved ${serviceId}/${hash}/${idx} -> ${url.substring(0, 80)}...`);
+        return url;
+      } catch (err) {
+        lastError = err;
+        const message = err && err.message ? err.message : String(err);
+        console.error(`[resolve] ERROR ${serviceId}/${hash}/${idx} (attempt ${attempt + 1}/${maxRetries + 1}): ${message}`);
+        
+        // Check if we should retry on 429
+        const is429 = message.includes('429') || message.includes('rate limit') || message.includes('Too Many Requests');
+        if (is429 && attempt < maxRetries) {
+          const waitMs = 1000 * (attempt + 1); // 1s, 2s
+          console.log(`[resolve] Rate limited (429), waiting ${waitMs}ms before retry...`);
+          await new Promise(r => setTimeout(r, waitMs));
+          continue; // Retry
+        }
+        // Don't cache errors - break and throw
+        break;
+      }
+    }
+    
+    // If we get here, all retries failed
+    throw lastError;
+  })();
+  
+  inFlightMap.set(cacheKey, inFlightPromise);
+  
   try {
-    const url = await RESOLVERS[serviceId]({
-      apiKey,
-      infoHash: hash,
-      fileIdx: idx,
-      filename,
-      timeoutMs: budget
-    });
-    if (!url) throw new Error('Resolver returned no URL');
-    cacheSet(resolveCache, cacheKey, { url }, RESOLVE_TTL);
-    console.log(`[resolve] Resolved ${serviceId}/${hash}/${idx} -> ${url.substring(0, 80)}...`);
+    const url = await inFlightPromise;
     return url;
-  } catch (err) {
-    const message = err && err.message ? err.message : String(err);
-    cacheSet(resolveCache, cacheKey, { error: message }, NEG_TTL);
-    console.error(`[resolve] ERROR ${serviceId}/${hash}/${idx}: ${message}`);
-    throw new Error(message);
+  } finally {
+    inFlightMap.delete(cacheKey);
   }
 }
 
