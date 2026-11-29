@@ -8,9 +8,7 @@ import {
   ADDONS,
   buildStreamUrl,
   parseStreams,
-  mergeItems,
-  parseSize,
-  formatSize
+  mergeItems
 } from './dmm-keyless.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -18,10 +16,13 @@ const __dirname = dirname(__filename);
 
 const app = express();
 
+// Render (and most clouds) terminate TLS at their proxy: trust X-Forwarded-* headers.
+app.set('trust proxy', 1);
+
 app.use(cors({
   origin: '*',
   methods: ['GET', 'OPTIONS'],
-  allowedHeaders: ['Content-Type'],
+  allowedHeaders: ['*'],
   credentials: false
 }));
 
@@ -29,15 +30,11 @@ app.use(express.json());
 
 const MANIFEST_BASE = JSON.parse(readFileSync(join(__dirname, 'manifest.json'), 'utf-8'));
 
-function decodeConfig(configParam) {
-  if (!configParam) return getDefaultConfig();
-  try {
-    const decoded = Buffer.from(configParam, 'base64url').toString('utf-8');
-    return { ...getDefaultConfig(), ...JSON.parse(decoded) };
-  } catch {
-    return getDefaultConfig();
-  }
-}
+const RESOLUTION_RANK = { '480p': 480, '720p': 720, '1080p': 1080, '2160p': 2160, '4k': 2160 };
+
+/* ------------------------------------------------------------------ *
+ * Configuration helpers
+ * ------------------------------------------------------------------ */
 
 function getDefaultConfig() {
   return {
@@ -70,155 +67,261 @@ function getDefaultConfig() {
       maxResolution: '',
       excludeKeywords: 'CAM,TS,TC,SCREENER,3D,HDCAM,WORKPRINT',
       languageExclude: '',
-      timeoutMs: 8000
+      timeoutMs: 7000
     }
   };
 }
 
-function applyConfigToStreams(streams, config) {
-  let result = [...streams];
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
 
-  if (config.filters.excludeKeywords) {
-    const keywords = config.filters.excludeKeywords.split(',').map(k => k.trim().toLowerCase()).filter(Boolean);
-    result = result.filter(s => !keywords.some(k => s.title.toLowerCase().includes(k)));
+function deepMerge(base, override) {
+  const out = isPlainObject(base) ? { ...base } : base;
+  if (!isPlainObject(override)) return out;
+  for (const [key, value] of Object.entries(override)) {
+    if (isPlainObject(value) && isPlainObject(out[key])) {
+      out[key] = deepMerge(out[key], value);
+    } else {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+function decodeConfig(configParam) {
+  const defaults = getDefaultConfig();
+  if (!configParam) return defaults;
+
+  let raw = configParam;
+  try {
+    raw = decodeURIComponent(configParam);
+  } catch {
+    raw = configParam;
   }
 
-  if (config.filters.languageExclude) {
-    const langs = config.filters.languageExclude.split(',').map(l => l.trim().toLowerCase()).filter(Boolean);
-    result = result.filter(s => !langs.some(l => s.title.toLowerCase().includes(l)));
+  // Try Base64URL first (what the /configure page generates)
+  try {
+    const b64 = raw.replace(/-/g, '+').replace(/_/g, '/');
+    const json = Buffer.from(b64, 'base64').toString('utf-8');
+    if (json.trim().startsWith('{')) return deepMerge(defaults, JSON.parse(json));
+  } catch {
+    /* ignore */
   }
 
-  if (config.filters.minResolution || config.filters.maxResolution) {
-    result = result.filter(s => {
-      const title = s.title.toUpperCase();
-      const resMatch = title.match(/(4K|2160P|1080P|720P|480P)/);
-      if (!resMatch) return true;
-      const res = resMatch[1];
-      const resOrder = { '480P': 480, '720P': 720, '1080P': 1080, '2160P': 2160, '4K': 2160 };
-      const val = resOrder[res] || 0;
-      if (config.filters.minResolution) {
-        const minOrder = { '480p': 480, '720p': 720, '1080p': 1080, '2160p': 2160, '4k': 2160 };
-        const minVal = minOrder[config.filters.minResolution.toLowerCase()] || 0;
-        if (val < minVal) return false;
-      }
-      if (config.filters.maxResolution) {
-        const maxOrder = { '480p': 480, '720p': 720, '1080p': 1080, '2160p': 2160, '4k': 2160 };
-        const maxVal = maxOrder[config.filters.maxResolution.toLowerCase()] || Infinity;
-        if (val > maxVal) return false;
-      }
-      return true;
-    });
+  // Fallback: raw URL-encoded JSON
+  try {
+    if (raw.trim().startsWith('{')) return deepMerge(defaults, JSON.parse(raw));
+  } catch {
+    /* ignore */
   }
 
-  const sortMode = config.sorting.mode;
-  result.sort((a, b) => {
-    const aCached = a.name.includes('✓') ? 1 : 0;
-    const bCached = b.name.includes('✓') ? 1 : 0;
-    const aSeeders = a.name.match(/S:(\d+)/)?.[1] ? parseInt(a.name.match(/S:(\d+)/)[1]) : 0;
-    const bSeeders = b.name.match(/S:(\d+)/)?.[1] ? parseInt(b.name.match(/S:(\d+)/)[1]) : 0;
-    const aSize = a.name.match(/\|\s*([\d.]+\s*[GM]B)\s*\|/)?.[1] || '0 B';
-    const bSize = b.name.match(/\|\s*([\d.]+\s*[GM]B)\s*\|/)?.[1] || '0 B';
-    const aSizeBytes = parseSize(aSize);
-    const bSizeBytes = parseSize(bSize);
+  return defaults;
+}
 
-    switch (sortMode) {
+function getBaseUrl(req) {
+  const host = req.get('host') || `localhost:${process.env.PORT || 7000}`;
+  const isLocal = /^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?$/i.test(host);
+  const forwarded = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+
+  let proto;
+  if (isLocal) {
+    proto = 'http';
+  } else if (forwarded === 'https' || req.secure) {
+    proto = 'https';
+  } else {
+    // Public host without a trustworthy scheme: never emit http:// for Stremio.
+    proto = 'https';
+  }
+  return `${proto}://${host}`;
+}
+
+/* ------------------------------------------------------------------ *
+ * Stream metadata helpers
+ * ------------------------------------------------------------------ */
+
+function extractMeta(title) {
+  const text = title || '';
+  const upper = text.toUpperCase();
+
+  let resolution = null;
+  const resMatch = upper.match(/(\d{3,4}P|\b4K\b)/);
+  if (resMatch) resolution = resMatch[1] === '4K' ? '4K' : resMatch[1].toLowerCase();
+
+  let source = null;
+  if (/REMUX/.test(upper)) source = 'REMUX';
+  else if (/BLU-?RAY|BDRIP|BRRIP/.test(upper)) source = 'BluRay';
+  else if (/WEB-?DL/.test(upper)) source = 'WEB-DL';
+  else if (/WEB-?RIP/.test(upper)) source = 'WEBRip';
+  else if (/HDTV/.test(upper)) source = 'HDTV';
+  else if (/DVD-?RIP|DVDRIP/.test(upper)) source = 'DVDRip';
+  else if (/HDCAM|\bCAM\b/.test(upper)) source = 'CAM';
+
+  let codec = null;
+  if (/X265|H\.?265|HEVC/.test(upper)) codec = 'x265/HEVC';
+  else if (/X264|H\.?264|AVC/.test(upper)) codec = 'x264/AVC';
+  else if (/AV1/.test(upper)) codec = 'AV1';
+  else if (/VP9/.test(upper)) codec = 'VP9';
+
+  return { resolution, source, codec };
+}
+
+function resolutionRank(resolution) {
+  if (!resolution) return null;
+  const key = String(resolution).toLowerCase();
+  if (RESOLUTION_RANK[key] != null) return RESOLUTION_RANK[key];
+  const match = key.match(/(\d{3,4})/);
+  return match ? parseInt(match[1], 10) : null;
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildKeywordRegexes(csv) {
+  if (!csv) return [];
+  return csv
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((keyword) => new RegExp(`(^|[^a-z0-9])${escapeRegExp(keyword)}([^a-z0-9]|$)`, 'i'));
+}
+
+function passesFilters(item, config, excludeRegexes, languageRegexes) {
+  const title = item.title || '';
+
+  if (config.debrid.hideUncached && !(item.cachedBy && item.cachedBy.length)) {
+    return false;
+  }
+
+  // Word-boundary matching so "TS" does NOT match "DTS" and "CAM" does not match "Camera".
+  if (excludeRegexes.some((re) => re.test(title))) return false;
+  if (languageRegexes.some((re) => re.test(title))) return false;
+
+  const rank = resolutionRank(extractMeta(title).resolution);
+  if (rank != null) {
+    const minRank = resolutionRank(config.filters.minResolution);
+    const maxRank = resolutionRank(config.filters.maxResolution);
+    if (minRank != null && rank < minRank) return false;
+    if (maxRank != null && rank > maxRank) return false;
+  }
+
+  return true;
+}
+
+function sortItems(items, config) {
+  const mode = config.sorting.mode;
+  const cached = (item) => (item.cachedBy && item.cachedBy.length ? 1 : 0);
+
+  return [...items].sort((a, b) => {
+    switch (mode) {
       case 'cache-seeders':
-        return bCached - aCached || bSeeders - aSeeders;
+        return cached(b) - cached(a) || b.seeders - a.seeders || b.sizeBytes - a.sizeBytes;
       case 'cache-size':
-        return bCached - aCached || bSizeBytes - aSizeBytes;
+        return cached(b) - cached(a) || b.sizeBytes - a.sizeBytes || b.seeders - a.seeders;
       case 'seeders':
-        return bSeeders - aSeeders;
+        return b.seeders - a.seeders || b.sizeBytes - a.sizeBytes;
       case 'size':
-        return bSizeBytes - aSizeBytes;
+        return b.sizeBytes - a.sizeBytes || b.seeders - a.seeders;
       default:
-        return bCached - aCached || bSeeders - aSeeders;
+        return cached(b) - cached(a) || b.seeders - a.seeders;
     }
   });
-
-  if (config.sorting.limit > 0) {
-    result = result.slice(0, config.sorting.limit);
-  }
-
-  return result;
 }
 
-function enhanceStreamName(item, config) {
-  const parts = ['DMM'];
+function buildName(item, config) {
+  const { resolution, source, codec } = extractMeta(item.title);
+  const display = config.display;
+  const parts = [];
 
-  if (config.display.showResolution) {
-    const title = item.title.toUpperCase();
-    const resMatch = title.match(/(4K|2160P|1080P|720P|480P)/);
-    if (resMatch) parts.push(resMatch[1].replace('2160P', '4K'));
-  }
+  if (display.showResolution && resolution) parts.push(resolution);
+  if (display.showSourceQuality && source) parts.push(source);
+  if (display.showCodec && codec) parts.push(codec);
+  if (display.showSize && item.formattedSize) parts.push(item.formattedSize);
+  if (display.showSeeders) parts.push(`S:${item.seeders}`);
+  if (display.showCacheIndicator && item.cachedBy && item.cachedBy.length) parts.push('✓');
 
-  if (config.display.showSourceQuality) {
-    const title = item.title.toUpperCase();
-    if (title.includes('REMUX') || title.includes('BDREMUX') || title.includes('BLURAY REMUX')) parts.push('REMUX');
-    else if (title.includes('BDRip') || title.includes('BDRIP')) parts.push('BDRip');
-    else if (title.includes('WEB-DL') || title.includes('WEBDL')) parts.push('WEB-DL');
-    else if (title.includes('WEBRIP') || title.includes('WEB RIP')) parts.push('WEBRIP');
-    else if (title.includes('HDTV')) parts.push('HDTV');
-    else if (title.includes('DVDRIP') || title.includes('DVD RIP')) parts.push('DVDRip');
-  }
-
-  if (config.display.showCodec) {
-    const title = item.title.toUpperCase();
-    if (title.includes('X265') || title.includes('H265') || title.includes('HEVC')) parts.push('x265/HEVC');
-    else if (title.includes('X264') || title.includes('H264') || title.includes('AVC')) parts.push('x264/AVC');
-    else if (title.includes('AV1')) parts.push('AV1');
-    else if (title.includes('VP9')) parts.push('VP9');
-  }
-
-  if (config.display.showSize && item.formattedSize) {
-    parts.push(item.formattedSize);
-  }
-
-  if (config.display.showSeeders) {
-    parts.push(`S:${item.seeders}`);
-  }
-
-  if (config.display.showCacheIndicator && item.cachedBy && item.cachedBy.length > 0) {
-    parts.push('✓');
-  }
-
-  return parts.join(' | ');
+  return parts.length ? parts.join(' | ') : 'DMM';
 }
 
-async function fetchJsonWithTimeout(url, label, timeoutMs = 8000) {
+function buildTitle(item, config) {
+  let title = item.title || '';
+  if (config.display.showFilename && item.filename && !title.includes(item.filename)) {
+    title = `${title}\n${item.filename}`;
+  }
+  return title;
+}
+
+function makeStream(item, config) {
+  const stream = {
+    name: buildName(item, config),
+    title: buildTitle(item, config),
+    behaviorHints: {
+      bingeGroup: `dmm|${item.infoHash}|${item.id}`,
+      filename: item.filename || item.title,
+      notWebReady: true
+    }
+  };
+
+  if (item.infoHash) {
+    stream.infoHash = item.infoHash;
+    if (item.fileIdx != null) stream.fileIdx = item.fileIdx;
+  } else if (item.magnetUrl) {
+    stream.url = item.magnetUrl;
+  }
+
+  return stream;
+}
+
+/* ------------------------------------------------------------------ *
+ * Network
+ * ------------------------------------------------------------------ */
+
+async function fetchJsonWithTimeout(url, label, timeoutMs) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       headers: { Accept: 'application/json,text/plain,*/*;q=0.8' },
       signal: controller.signal
     });
-    clearTimeout(timeout);
     if (res.status === 429) throw new Error('Rate limited');
     if (res.status === 401 || res.status === 403) throw new Error('Unauthorized');
-    if (!res.ok) throw new Error(`HTTP ${res.status} for ${label}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.text();
   } catch (err) {
-    clearTimeout(timeout);
     if (err.name === 'AbortError') throw new Error(`Timeout (${timeoutMs}ms) for ${label}`);
     throw err;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-function makeManifest(config) {
+/* ------------------------------------------------------------------ *
+ * Manifest
+ * ------------------------------------------------------------------ */
+
+function makeManifest() {
   return {
     ...MANIFEST_BASE,
-    resources: ['stream', 'meta', 'configure'],
-    types: ['movie', 'series']
+    resources: ['stream'],
+    types: ['movie', 'series'],
+    idPrefixes: ['tt'],
+    catalogs: [],
+    behaviorHints: { configurable: true, configurationRequired: false }
   };
 }
+
+/* ------------------------------------------------------------------ *
+ * Configure page
+ * ------------------------------------------------------------------ */
 
 function makeConfigureHtml(configParam, baseUrl) {
   const config = configParam ? decodeConfig(configParam) : getDefaultConfig();
   const encodedConfig = configParam || Buffer.from(JSON.stringify(config)).toString('base64url');
   const manifestUrl = `/${encodedConfig}/manifest.json`;
-  const stremioUrl = `stremio://${manifestUrl.replace(/^\//, '')}`;
   const fullManifestUrl = `${baseUrl}${manifestUrl}`;
-  const fullStremioUrl = `stremio://${fullManifestUrl.replace(/^https?:\/\/[^/]+\//, '')}`;
+  const stremioUrl = `stremio://${fullManifestUrl.replace(/^https?:\/\//, '')}`;
 
   return `<!DOCTYPE html>
 <html lang="fr">
@@ -274,14 +377,14 @@ function makeConfigureHtml(configParam, baseUrl) {
 
   <div class="card">
     <h2>📋 Generated URLs</h2>
-    <p class="hint">Copy the Manifest URL or click "Install in Stremio" to add directly.</p>
+    <p class="hint">Copy the Manifest URL or click "Install in Stremio" to add directly. The URL is always HTTPS.</p>
     <div class="url-box">
       <strong>Manifest URL:</strong><br>
       <code id="manifestUrl">${fullManifestUrl}</code>
       <button class="copy-btn" onclick="copyToClipboard('manifestUrl', this)">Copy</button>
     </div>
     <div class="btn-group">
-      <a class="btn btn-primary" href="${fullStremioUrl}" target="_blank">📥 Install in Stremio</a>
+      <a class="btn btn-primary" id="installLink" href="${stremioUrl}" target="_blank">📥 Install in Stremio</a>
       <button class="btn btn-secondary" onclick="copyToClipboard('manifestUrl', this)">📋 Copy Manifest URL</button>
     </div>
   </div>
@@ -366,7 +469,7 @@ function makeConfigureHtml(configParam, baseUrl) {
       <div class="section">
         <label for="excludeKeywords">Exclude Keywords (comma-separated)</label>
         <input type="text" id="excludeKeywords" name="filters.excludeKeywords" value="${config.filters.excludeKeywords}" placeholder="CAM, TS, 3D, SCREENER...">
-        <p class="hint">Streams containing these words in the title will be hidden.</p>
+        <p class="hint">Whole-word match: "TS" will not remove "DTS". Streams containing these words will be hidden.</p>
       </div>
       <div class="section">
         <label for="languageExclude">Exclude Languages (comma-separated)</label>
@@ -376,10 +479,10 @@ function makeConfigureHtml(configParam, baseUrl) {
       <div class="row">
         <div>
           <label for="timeoutMs">Request Timeout (ms)</label>
-          <input type="number" id="timeoutMs" name="filters.timeoutMs" min="3000" max="30000" step="1000" value="${config.filters.timeoutMs}">
+          <input type="number" id="timeoutMs" name="filters.timeoutMs" min="3000" max="15000" step="1000" value="${config.filters.timeoutMs}">
         </div>
       </div>
-      <p class="hint">Timeout per source (Torrentio, Peerflix). Lower = faster failures, higher = more complete results.</p>
+      <p class="hint">Timeout per source (Torrentio, Peerflix), fetched in parallel. Keep ≤ 8000ms so Stremio does not time out.</p>
     </div>
 
     <div class="btn-group">
@@ -409,7 +512,7 @@ function makeConfigureHtml(configParam, baseUrl) {
         display: { showResolution: true, showSourceQuality: true, showCodec: true, showSize: true, showSeeders: true, showFilename: true, showCacheIndicator: true },
         sorting: { mode: 'cache-seeders', limit: 100 },
         debrid: { showRealDebrid: true, showAllDebrid: false, showTorBox: false, showPremiumize: false, showDebridLink: false, showOffcloud: false, showHighway: false, hideUncached: false, prioritizeCached: true },
-        filters: { minResolution: '', maxResolution: '', excludeKeywords: 'CAM,TS,TC,SCREENER,3D,HDCAM,WORKPRINT', languageExclude: '', timeoutMs: 8000 }
+        filters: { minResolution: '', maxResolution: '', excludeKeywords: 'CAM,TS,TC,SCREENER,3D,HDCAM,WORKPRINT', languageExclude: '', timeoutMs: 7000 }
       };
     }
 
@@ -430,12 +533,14 @@ function makeConfigureHtml(configParam, baseUrl) {
       return btoa(JSON.stringify(config)).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=/g, '');
     }
 
-    document.getElementById('configForm').addEventListener('submit', async (e) => {
+    document.getElementById('configForm').addEventListener('submit', (e) => {
       e.preventDefault();
       const config = getFormConfig();
       const encoded = encodeConfig(config);
-      const newUrl = \`\${window.location.origin}/\${encoded}/manifest.json\`;
+      const origin = window.location.origin;
+      const newUrl = origin + '/' + encoded + '/manifest.json';
       document.getElementById('manifestUrl').textContent = newUrl;
+      document.getElementById('installLink').href = 'stremio://' + newUrl.replace(/^https?:\\/\\//, '');
       document.getElementById('configPreview').textContent = JSON.stringify(config, null, 2);
       showToast('Configuration saved! New manifest URL generated above.');
     });
@@ -461,7 +566,7 @@ function makeConfigureHtml(configParam, baseUrl) {
       for (const [key, value] of Object.entries(config)) {
         if (typeof value === 'object') {
           for (const [subKey, subValue] of Object.entries(value)) {
-            const input = form.querySelector(\`[name="\${key}.\${subKey}"]\`);
+            const input = form.querySelector('[name="' + key + '.' + subKey + '"]');
             if (input) {
               if (input.type === 'checkbox') input.checked = subValue;
               else input.value = subValue;
@@ -487,7 +592,9 @@ function makeConfigureHtml(configParam, baseUrl) {
 </html>`;
 }
 
-const CONFIG_REGEX = /^([A-Za-z0-9_-]+)\/(.+)$/;
+/* ------------------------------------------------------------------ *
+ * Routes
+ * ------------------------------------------------------------------ */
 
 app.get('/manifest.json', (req, res) => {
   res.set({
@@ -495,101 +602,104 @@ app.get('/manifest.json', (req, res) => {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'public, max-age=3600'
   });
-  res.json(makeManifest(null));
+  res.json(makeManifest());
 });
 
 app.get('/:config/manifest.json', (req, res) => {
-  const config = decodeConfig(req.params.config);
   res.set({
     'Access-Control-Allow-Origin': '*',
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'public, max-age=3600'
   });
-  res.json(makeManifest(config));
+  res.json(makeManifest());
 });
 
 app.get('/configure', (req, res) => {
-  const baseUrl = `${req.protocol}://${req.get('host')}`;
   res.set({
     'Access-Control-Allow-Origin': '*',
     'Content-Type': 'text/html; charset=utf-8',
     'Cache-Control': 'no-cache'
   });
-  res.send(makeConfigureHtml(null, baseUrl));
+  res.send(makeConfigureHtml(null, getBaseUrl(req)));
 });
 
 app.get('/:config/configure', (req, res) => {
-  const baseUrl = `${req.protocol}://${req.get('host')}`;
   res.set({
     'Access-Control-Allow-Origin': '*',
     'Content-Type': 'text/html; charset=utf-8',
     'Cache-Control': 'no-cache'
   });
-  res.send(makeConfigureHtml(req.params.config, baseUrl));
+  res.send(makeConfigureHtml(req.params.config, getBaseUrl(req)));
 });
 
-async function handleStreamRequest(req, res, config) {
+async function handleStreamRequest(req, res, config, configParam) {
+  const startedAt = Date.now();
+  res.set({
+    'Access-Control-Allow-Origin': '*',
+    'Content-Type': 'application/json; charset=utf-8'
+  });
+
   try {
     const { type, id } = req.params;
-    const imdbId = id.split(':')[0];
-    const season = id.split(':')[1] ? parseInt(id.split(':')[1]) : null;
-    const episode = id.split(':')[2] ? parseInt(id.split(':')[2]) : null;
+    const parts = id.split(':');
+    const imdbId = parts[0];
+    const season = parts[1] ? parseInt(parts[1], 10) : null;
+    const episode = parts[2] ? parseInt(parts[2], 10) : null;
+    const label = configParam ? 'custom' : 'default';
 
     if (!/^tt\d+$/.test(imdbId)) {
+      console.log(`[stream] ${label} ${type}/${id} -> invalid id, returning []`);
       return res.json({ streams: [] });
     }
 
-    const allItems = [];
-    const timeoutMs = config.filters.timeoutMs;
+    const timeoutMs = Math.min(Math.max(Number(config.filters.timeoutMs) || 7000, 2000), 15000);
+    console.log(`[stream] ${label} ${type}/${id} timeout=${timeoutMs}ms sort=${config.sorting.mode} limit=${config.sorting.limit} hideUncached=${config.debrid.hideUncached}`);
 
-    for (const addon of ADDONS) {
-      try {
+    const settled = await Promise.allSettled(
+      ADDONS.map(async (addon) => {
         const streamUrl = buildStreamUrl(addon.baseUrl, imdbId, type, season, episode);
-        const body = await fetchJsonWithTimeout(streamUrl, `${addon.name} stream`, timeoutMs);
+        const body = await fetchJsonWithTimeout(streamUrl, addon.name, timeoutMs);
         const items = parseStreams(body, { id: 'dmm', name: 'DMM' }, imdbId, true, false, null);
-        allItems.push(...items);
-      } catch (err) {
-        console.warn(`${addon.name} failed:`, err.message);
+        return { name: addon.name, items };
+      })
+    );
+
+    const perSource = [];
+    let all = [];
+    for (const result of settled) {
+      if (result.status === 'fulfilled') {
+        perSource.push(`${result.value.name}=${result.value.items.length}`);
+        all = all.concat(result.value.items);
+      } else {
+        perSource.push(`failed(${result.reason && result.reason.message ? result.reason.message : result.reason})`);
       }
     }
 
-    const merged = mergeItems(allItems);
-    const streams = merged
-      .map(item => ({
-        ...item,
-        name: enhanceStreamName(item, config)
-      }))
-      .filter(s => {
-        if (config.debrid.hideUncached && !s.name.includes('✓')) return false;
-        return true;
-      });
+    const merged = mergeItems(all);
+    const excludeRegexes = buildKeywordRegexes(config.filters.excludeKeywords);
+    const languageRegexes = buildKeywordRegexes(config.filters.languageExclude);
 
-    const finalStreams = applyConfigToStreams(streams, config);
+    let filtered = merged.filter((item) => passesFilters(item, config, excludeRegexes, languageRegexes));
+    filtered = sortItems(filtered, config);
+    if (config.sorting.limit > 0) filtered = filtered.slice(0, config.sorting.limit);
 
-    res.set({
-      'Access-Control-Allow-Origin': '*',
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'public, max-age=300'
-    });
-    res.json({ streams: finalStreams });
+    const streams = filtered.map((item) => makeStream(item, config));
+
+    console.log(`[stream] ${label} sources[${perSource.join(', ')}] merged=${merged.length} filtered=${filtered.length} returned=${streams.length} in ${Date.now() - startedAt}ms`);
+
+    res.json({ streams });
   } catch (err) {
-    console.error('Stream error:', err);
-    res.set({
-      'Access-Control-Allow-Origin': '*',
-      'Content-Type': 'application/json; charset=utf-8'
-    });
+    console.error(`[stream] error after ${Date.now() - startedAt}ms:`, err);
     res.json({ streams: [] });
   }
 }
 
 app.get('/stream/:type/:id.json', (req, res) => {
-  const config = getDefaultConfig();
-  handleStreamRequest(req, res, config);
+  handleStreamRequest(req, res, getDefaultConfig(), null);
 });
 
 app.get('/:config/stream/:type/:id.json', (req, res) => {
-  const config = decodeConfig(req.params.config);
-  handleStreamRequest(req, res, config);
+  handleStreamRequest(req, res, decodeConfig(req.params.config), req.params.config);
 });
 
 app.get('/meta/:type/:id.json', (req, res) => {
@@ -611,6 +721,6 @@ app.get('/:config/meta/:type/:id.json', (req, res) => {
 const PORT = process.env.PORT || 7000;
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`DMM Keyless Stremio addon running on port ${PORT}`);
-  console.log(`Manifest: http://localhost:${PORT}/manifest.json`);
-  console.log(`Configure: http://localhost:${PORT}/configure`);
+  console.log(`Manifest:   http://localhost:${PORT}/manifest.json`);
+  console.log(`Configure:  http://localhost:${PORT}/configure`);
 });

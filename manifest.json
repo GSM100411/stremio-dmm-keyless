@@ -6,7 +6,7 @@
   "logo": "https://debridmediamanager.com/favicon.ico",
   "background": "https://debridmediamanager.com/banner.png",
   "types": ["movie", "series"],
-  "resources": ["stream", "meta", "configure"],
+  "resources": ["stream"],
   "catalogs": [],
   "idPrefixes": ["tt"],
   "contactEmail": "",
