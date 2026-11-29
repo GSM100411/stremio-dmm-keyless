@@ -546,11 +546,11 @@ function makeConfigureHtml(configParam, baseUrl) {
       <div class="url-box">
         <strong>Manifest URL:</strong><br>
         <code id="manifestUrl">${fullManifestUrl}</code>
-        <button class="copy-btn" data-copy-manifest="${fullManifestUrl}">Copy</button>
+        <button class="copy-btn" data-copy-manifest="${fullManifestUrl}" onclick="window.copyToClipboard && window.copyToClipboard('${fullManifestUrl}', this, 'Copy')">Copy</button>
       </div>
       <div class="btn-group">
         <a class="btn btn-primary" id="installLink" href="${stremioUrl}" target="_blank">📥 Install in Stremio</a>
-        <button class="btn btn-secondary" data-copy-manifest="${fullManifestUrl}">📋 Copy Manifest URL</button>
+        <button class="btn btn-secondary" data-copy-manifest="${fullManifestUrl}" onclick="window.copyToClipboard && window.copyToClipboard('${fullManifestUrl}', this, '📋 Copy Manifest URL')">📋 Copy Manifest URL</button>
       </div>
     </div>
 
@@ -605,9 +605,9 @@ function makeConfigureHtml(configParam, baseUrl) {
       <h2>⚡ Presets</h2>
       <p class="hint">Apply a preset, then Save & Generate New URL.</p>
       <div class="btn-group">
-        <button type="button" class="btn btn-secondary" data-preset="uhd">🎬 4K / HDR</button>
-        <button type="button" class="btn btn-secondary" data-preset="cache">⚡ Débrid Cache Only</button>
-        <button type="button" class="btn btn-secondary" data-preset="balanced">⚖️ Équilibré</button>
+        <button type="button" class="btn btn-secondary" data-preset="uhd" onclick="window.applyPreset && window.applyPreset('uhd')">🎬 4K / HDR</button>
+        <button type="button" class="btn btn-secondary" data-preset="cache" onclick="window.applyPreset && window.applyPreset('cache')">⚡ Débrid Cache Only</button>
+        <button type="button" class="btn btn-secondary" data-preset="balanced" onclick="window.applyPreset && window.applyPreset('balanced')">⚖️ Équilibré</button>
       </div>
     </div>
 
@@ -706,19 +706,19 @@ function makeConfigureHtml(configParam, baseUrl) {
     <div class="card">
       <h2>📤 Import / Export</h2>
       <div class="btn-group" style="margin-bottom: 12px;">
-        <button type="button" class="btn btn-secondary" id="copyJsonBtn">📋 Copy JSON</button>
-        <button type="button" class="btn btn-secondary" id="copyB64Btn">📋 Copy Base64</button>
+        <button type="button" class="btn btn-secondary" id="copyJsonBtn" onclick="window.copyConfigJson && window.copyConfigJson(this)">📋 Copy JSON</button>
+        <button type="button" class="btn btn-secondary" id="copyB64Btn" onclick="window.copyConfigBase64 && window.copyConfigBase64(this)">📋 Copy Base64</button>
       </div>
       <div class="section">
         <label for="configImport">Import JSON or Base64</label>
         <textarea id="configImport" rows="4" placeholder="Paste JSON or Base64URL config here..."></textarea>
         <div class="btn-group">
-          <button type="button" class="btn btn-secondary" id="importBtn">📥 Import</button>
+          <button type="button" class="btn btn-secondary" id="importBtn" onclick="window.importConfig && window.importConfig()">📥 Import</button>
         </div>
       </div>
     </div>
-      <button type="button" class="btn btn-primary" id="saveBtn">💾 Save & Generate New URL</button>
-      <button type="button" class="btn btn-secondary" id="resetBtn">🔄 Reset to Defaults</button>
+      <button type="button" class="btn btn-primary" id="saveBtn" onclick="window.saveConfig && window.saveConfig()">💾 Save & Generate New URL</button>
+      <button type="button" class="btn btn-secondary" id="resetBtn" onclick="window.resetToDefaults && window.resetToDefaults()">🔄 Reset to Defaults</button>
     </div>
   </form>
 
