@@ -243,4 +243,4 @@ function mergeItems(items) {
     .sort((a, b) => b.seeders - a.seeders || b.sizeBytes - a.sizeBytes);
 }
 
-export { ADDONS, cleanQuery, titleQueries, parseSeasonEpisode, buildTitleSearchUrl, parseTitleResults, selectTitle, buildStreamUrl, parseStreams };
+export { ADDONS, cleanQuery, titleQueries, parseSeasonEpisode, buildTitleSearchUrl, parseTitleResults, selectTitle, buildStreamUrl, parseStreams, mergeItems, parseSize, formatSize };
