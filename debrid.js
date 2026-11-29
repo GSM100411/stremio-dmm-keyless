@@ -165,6 +165,9 @@ async function checkRealDebrid(hashes, apiKey, timeoutMs) {
   for (const group of chunk(hashes, 100)) {
     const url = `https://api.real-debrid.com/rest/1.0/torrents/instantAvailability/${group.join('/')}`;
     const json = await fetchJson(url, { headers: { Authorization: `Bearer ${apiKey}` } }, timeoutMs, 'Real-Debrid');
+    console.log('[RD] API response keys:', Object.keys(json || {}).length, 'first few:', Object.keys(json || {}).slice(0, 5));
+    const parsed = parseRealDebrid(json);
+    console.log('[RD] Parsed cached:', parsed.size, 'hashes');
     for (const hash of parseRealDebrid(json)) cached.add(hash);
   }
   return cached;

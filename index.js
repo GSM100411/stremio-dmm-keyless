@@ -112,8 +112,12 @@ function deepMerge(base, override) {
 
 function decodeConfig(configParam) {
   const defaults = getDefaultConfig();
-  if (!configParam) return defaults;
+  if (!configParam) {
+    console.log('[DMM] decodeConfig: no configParam provided');
+    return defaults;
+  }
 
+  console.log('[DMM] decodeConfig input:', configParam.substring(0, 50) + '...');
   let raw = configParam;
   try {
     raw = decodeURIComponent(configParam);
@@ -125,18 +129,28 @@ function decodeConfig(configParam) {
   try {
     const b64 = raw.replace(/-/g, '+').replace(/_/g, '/');
     const json = Buffer.from(b64, 'base64').toString('utf-8');
-    if (json.trim().startsWith('{')) return deepMerge(defaults, JSON.parse(json));
-  } catch {
-    /* ignore */
+    console.log('[DMM] decodeConfig decoded JSON:', json.substring(0, 100));
+    if (json.trim().startsWith('{')) {
+      const merged = deepMerge(defaults, JSON.parse(json));
+      console.log('[DMM] decodeConfig merged services:', JSON.stringify(merged.debrid.services, null, 2));
+      return merged;
+    }
+  } catch (e) {
+    console.log('[DMM] decodeConfig base64 decode error:', e.message);
   }
 
   // Fallback: raw URL-encoded JSON
   try {
-    if (raw.trim().startsWith('{')) return deepMerge(defaults, JSON.parse(raw));
-  } catch {
-    /* ignore */
+    if (raw.trim().startsWith('{')) {
+      const merged = deepMerge(defaults, JSON.parse(raw));
+      console.log('[DMM] decodeConfig fallback merged services:', JSON.stringify(merged.debrid.services, null, 2));
+      return merged;
+    }
+  } catch (e) {
+    console.log('[DMM] decodeConfig fallback error:', e.message);
   }
 
+  console.log('[DMM] decodeConfig returning defaults');
   return defaults;
 }
 
@@ -160,12 +174,16 @@ function getBaseUrl(req) {
 function getEnabledDebridServices(config) {
   const servicesConfig = (config.debrid && config.debrid.services) || {};
   const enabled = [];
+  console.log('[DMM] getEnabledDebridServices: servicesConfig keys:', Object.keys(servicesConfig));
   for (const [id, definition] of Object.entries(DEBRID_SERVICES)) {
     const serviceConfig = servicesConfig[id];
+    console.log('[DMM] Checking service:', id, 'config:', serviceConfig);
     if (serviceConfig && serviceConfig.enabled && typeof serviceConfig.apiKey === 'string' && serviceConfig.apiKey.trim()) {
       enabled.push({ id, apiKey: serviceConfig.apiKey.trim(), service: definition });
+      console.log('[DMM] Enabled service:', id);
     }
   }
+  console.log('[DMM] Enabled services:', enabled.map(s => s.id));
   return enabled;
 }
 
@@ -1214,9 +1232,11 @@ async function handleStreamRequest(req, res, config, configParam) {
     if (checkableServices.length) {
       const uniqueHashes = [...new Set(merged.map((item) => item.infoHash).filter(Boolean))].slice(0, 300);
       const budget = Math.max(1500, Math.min(timeoutMs - 500, 4500));
+      console.log(`[stream] cache-check: checking ${uniqueHashes.length} unique hashes against ${checkableServices.map(s => s.id).join(', ')}`);
       const cacheResult = await checkCacheForHashes(uniqueHashes, checkableServices, budget);
       cacheMap = cacheResult.map;
       checkedServices = cacheResult.checkedServices || [];
+      console.log(`[stream] cache-check result: cached hashes=${cacheMap.size}, services=${checkedServices.map(s => s.id + ':' + s.cached + (s.error ? ' err=' + s.error : '')).join(', ')}`);
     }
 
     const cacheCheckFailed = checkableServices.length > 0
@@ -1288,7 +1308,9 @@ async function handleStreamRequest(req, res, config, configParam) {
 }
 
 app.get('/stream/:type/:id.json', (req, res) => {
-  handleStreamRequest(req, res, getDefaultConfig(), null);
+  const configParam = req.query.config || null;
+  const config = configParam ? decodeConfig(configParam) : getDefaultConfig();
+  handleStreamRequest(req, res, config, configParam);
 });
 
 app.get('/:config/stream/:type/:id.json', (req, res) => {
