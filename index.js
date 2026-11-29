@@ -1005,26 +1005,43 @@ function makeConfigureHtml(configParam, baseUrl) {
 
       // Attach event listeners immediately (script runs at end of body, DOMContentLoaded already fired)
       (function attach() {
+        console.log('[DMM] attach() running');
         // Preset buttons
-        document.querySelectorAll('[data-preset]').forEach(btn => {
+        const presetBtns = document.querySelectorAll('[data-preset]');
+        console.log('[DMM] Found preset buttons:', presetBtns.length);
+        presetBtns.forEach(btn => {
           btn.addEventListener('click', () => applyPreset(btn.dataset.preset));
         });
         // Import/Export buttons
         const copyJsonBtn = document.getElementById('copyJsonBtn');
         const copyB64Btn = document.getElementById('copyB64Btn');
         const importBtn = document.getElementById('importBtn');
-        if (copyJsonBtn) copyJsonBtn.addEventListener('click', () => copyConfigJson(copyJsonBtn));
-        if (copyB64Btn) copyB64Btn.addEventListener('click', () => copyConfigBase64(copyB64Btn));
-        if (importBtn) importBtn.addEventListener('click', importConfig);
+        if (!copyJsonBtn) console.error('[DMM] copyJsonBtn not found');
+        else copyJsonBtn.addEventListener('click', () => copyConfigJson(copyJsonBtn));
+        if (!copyB64Btn) console.error('[DMM] copyB64Btn not found');
+        else copyB64Btn.addEventListener('click', () => copyConfigBase64(copyB64Btn));
+        if (!importBtn) console.error('[DMM] importBtn not found');
+        else importBtn.addEventListener('click', importConfig);
         // Save/Reset buttons
         const saveBtn = document.getElementById('saveBtn');
         const resetBtn = document.getElementById('resetBtn');
-        if (saveBtn) saveBtn.addEventListener('click', saveConfig);
-        if (resetBtn) resetBtn.addEventListener('click', resetToDefaults);
+        if (!saveBtn) console.error('[DMM] saveBtn not found');
+        else saveBtn.addEventListener('click', saveConfig);
+        if (!resetBtn) console.error('[DMM] resetBtn not found');
+        else resetBtn.addEventListener('click', resetToDefaults);
         // Copy Manifest URL buttons
-        document.querySelectorAll('[data-copy-manifest]').forEach(btn => {
+        const copyManifestBtns = document.querySelectorAll('[data-copy-manifest]');
+        console.log('[DMM] Found copy manifest buttons:', copyManifestBtns.length);
+        copyManifestBtns.forEach(btn => {
           btn.addEventListener('click', () => copyToClipboard(btn.dataset.copyManifest, btn, 'Copy'));
         });
+        console.log('[DMM] attach() complete');
+      // Visible indicator that script loaded
+      const indicator = document.createElement('div');
+      indicator.textContent = '✓ Config script loaded';
+      indicator.style.cssText = 'position:fixed;top:10px;right:10px;background:#238636;color:#fff;padding:8px 12px;border-radius:4px;font-size:12px;z-index:9999;';
+      document.body.appendChild(indicator);
+      setTimeout(() => indicator.remove(), 5000);
       })();
 
       // Make functions globally accessible for any remaining onclick handlers
