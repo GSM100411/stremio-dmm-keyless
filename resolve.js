@@ -51,7 +51,16 @@ function isHash(value) {
   return /^[0-9a-f]{40}$/i.test(String(value || ''));
 }
 
-async function fetchJson(url, options, timeoutMs, label, maxRetries = 2) {
+async function fetchJson(url, options, timeoutMs, label, maxRetries = 1) {
+  // Proxy support via environment variable
+  const proxyUrl = process.env.HTTP_PROXY || process.env.HTTPS_PROXY || process.env.ALL_PROXY;
+  const fetchOptions = { ...options, signal: controller.signal };
+  if (proxyUrl) {
+    // Note: node-fetch doesn't support proxy natively; this is a placeholder
+    // For production, use a proper proxy agent like 'proxy-agent' or 'https-proxy-agent'
+    // fetchOptions.agent = new HttpsProxyAgent(proxyUrl);
+  }
+  
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(1000, timeoutMs));
   let lastError = null;
@@ -59,12 +68,20 @@ async function fetchJson(url, options, timeoutMs, label, maxRetries = 2) {
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       const res = await fetch(url, { ...options, signal: controller.signal });
+      
+      // Log response for 451 errors
+      if (res.status === 451) {
+        const body = await res.text();
+        console.error(`[${label}] HTTP 451 - URL: ${url} | Body: ${body.substring(0, 500)}`);
+        throw new Error(`${label} unavailable for legal reasons (451)`);
+      }
+      
       if (res.status === 401 || res.status === 403) throw new Error(`${label} rejected (${res.status})`);
       if (res.status === 404) throw new Error(`${label} not found (404)`);
-      if (res.status === 451) throw new Error(`${label} unavailable for legal reasons (451)`);
+      
       if (res.status === 429) {
         const retryAfter = res.headers.get('Retry-After');
-        const waitMs = retryAfter ? Math.min(parseInt(retryAfter) * 1000, 10000) : 1000 * (attempt + 1);
+        const waitMs = retryAfter ? Math.min(parseInt(retryAfter) * 1000, 2000) : 500;
         if (attempt < maxRetries) {
           console.log(`[${label}] Rate limited (429), waiting ${waitMs}ms before retry (attempt ${attempt + 1}/${maxRetries + 1})`);
           await new Promise(r => setTimeout(r, waitMs));
@@ -72,6 +89,7 @@ async function fetchJson(url, options, timeoutMs, label, maxRetries = 2) {
         }
         throw new Error(`${label} rate limited (429)`);
       }
+      
       if (!res.ok) throw new Error(`${label} HTTP ${res.status}`);
       const text = await res.text();
       if (!text) return {};
@@ -81,15 +99,14 @@ async function fetchJson(url, options, timeoutMs, label, maxRetries = 2) {
         throw new Error(`${label} returned invalid JSON`);
       }
     } catch (err) {
-      lastError = err;
       if (err.name === 'AbortError') throw new Error(`${label} timeout (${timeoutMs}ms)`);
-      // Don't retry on non-429 errors
+      // Don't retry on non-429 errors (including 451)
       if (!err.message.includes('429') && !err.message.includes('rate limit')) {
         throw err;
       }
       // For 429, continue to retry if attempts left
       if (attempt < maxRetries) {
-        const waitMs = 1000 * (attempt + 1);
+        const waitMs = Math.min(500 * (attempt + 1), 1000);
         console.log(`[${label}] Rate limited (429), waiting ${waitMs}ms before retry (attempt ${attempt + 1}/${maxRetries + 1})`);
         await new Promise(r => setTimeout(r, waitMs));
         continue;
@@ -165,7 +182,7 @@ async function resolveRealDebrid({ apiKey, infoHash, fileIdx, filename, timeoutM
       if (!/already|exist|duplicate|400/i.test(msg)) {
         // Check for 451 (unavailable for legal reasons) - provide more context
         if (msg.includes('451')) {
-          console.error('[RD] HTTP 451: Content unavailable for legal reasons (blocked/geo-restricted)');
+          console.error('[RD] HTTP 451 on addMagnet: Content unavailable for legal reasons (blocked/geo-restricted)');
           throw new Error('Real-Debrid: content unavailable for legal reasons (451) - likely geo-blocked or DMCA');
         }
         throw err;
