@@ -816,7 +816,7 @@ function makeConfigureHtml(configParam, baseUrl) {
       function encodeConfig(config) {
         const json = JSON.stringify(config);
         const b64 = btoa(unescape(encodeURIComponent(json)));
-        return b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        return b64.replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
       }
 
       function decodeImport(text) {
