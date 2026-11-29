@@ -10,6 +10,7 @@ import {
   parseStreams,
   mergeItems
 } from './dmm-keyless.js';
+import { DEBRID_SERVICES, checkCacheForHashes } from './debrid.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -45,22 +46,31 @@ function getDefaultConfig() {
       showSize: true,
       showSeeders: true,
       showFilename: true,
-      showCacheIndicator: true
+      showCacheIndicator: true,
+      showUncachedIndicator: false,
+      showAudioLanguages: true,
+      showSubtitles: true,
+      showHdr: true,
+      showAudioFormat: true,
+      showDuration: true,
+      showPackInfo: true
     },
     sorting: {
       mode: 'cache-seeders',
       limit: 100
     },
     debrid: {
-      showRealDebrid: true,
-      showAllDebrid: false,
-      showTorBox: false,
-      showPremiumize: false,
-      showDebridLink: false,
-      showOffcloud: false,
-      showHighway: false,
       hideUncached: false,
-      prioritizeCached: true
+      prioritizeCached: true,
+      services: {
+        realdebrid: { enabled: true, apiKey: '' },
+        alldebrid: { enabled: false, apiKey: '' },
+        torbox: { enabled: false, apiKey: '' },
+        premiumize: { enabled: false, apiKey: '' },
+        debridlink: { enabled: false, apiKey: '' },
+        offcloud: { enabled: false, apiKey: '' },
+        highway: { enabled: false, apiKey: '' }
+      }
     },
     filters: {
       minResolution: '',
@@ -136,26 +146,52 @@ function getBaseUrl(req) {
   return `${proto}://${host}`;
 }
 
+function getEnabledDebridServices(config) {
+  const servicesConfig = (config.debrid && config.debrid.services) || {};
+  const enabled = [];
+  for (const [id, definition] of Object.entries(DEBRID_SERVICES)) {
+    const serviceConfig = servicesConfig[id];
+    if (serviceConfig && serviceConfig.enabled && typeof serviceConfig.apiKey === 'string' && serviceConfig.apiKey.trim()) {
+      enabled.push({ id, apiKey: serviceConfig.apiKey.trim(), service: definition });
+    }
+  }
+  return enabled;
+}
+
+function resolveLimit(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed || /^(0|unlimited|all|infinity|∞)$/i.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : null;
+  }
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? Math.floor(value) : null;
+  }
+  return null;
+}
+
 /* ------------------------------------------------------------------ *
  * Stream metadata helpers
  * ------------------------------------------------------------------ */
 
-function extractMeta(title) {
-  const text = title || '';
-  const upper = text.toUpperCase();
+function extractMeta(text) {
+  const source = text || '';
+  const upper = source.toUpperCase();
 
   let resolution = null;
   const resMatch = upper.match(/(\d{3,4}P|\b4K\b)/);
   if (resMatch) resolution = resMatch[1] === '4K' ? '4K' : resMatch[1].toLowerCase();
 
-  let source = null;
-  if (/REMUX/.test(upper)) source = 'REMUX';
-  else if (/BLU-?RAY|BDRIP|BRRIP/.test(upper)) source = 'BluRay';
-  else if (/WEB-?DL/.test(upper)) source = 'WEB-DL';
-  else if (/WEB-?RIP/.test(upper)) source = 'WEBRip';
-  else if (/HDTV/.test(upper)) source = 'HDTV';
-  else if (/DVD-?RIP|DVDRIP/.test(upper)) source = 'DVDRip';
-  else if (/HDCAM|\bCAM\b/.test(upper)) source = 'CAM';
+  let sourceQuality = null;
+  if (/REMUX/.test(upper)) sourceQuality = 'REMUX';
+  else if (/BLU-?RAY|BDRIP|BRRIP/.test(upper)) sourceQuality = 'BluRay';
+  else if (/WEB-?DL/.test(upper)) sourceQuality = 'WEB-DL';
+  else if (/WEB-?RIP/.test(upper)) sourceQuality = 'WEBRip';
+  else if (/HDTV/.test(upper)) sourceQuality = 'HDTV';
+  else if (/DVD-?RIP|DVDRIP/.test(upper)) sourceQuality = 'DVDRip';
+  else if (/HDCAM|\bCAM\b/.test(upper)) sourceQuality = 'CAM';
 
   let codec = null;
   if (/X265|H\.?265|HEVC/.test(upper)) codec = 'x265/HEVC';
@@ -163,7 +199,152 @@ function extractMeta(title) {
   else if (/AV1/.test(upper)) codec = 'AV1';
   else if (/VP9/.test(upper)) codec = 'VP9';
 
-  return { resolution, source, codec };
+  return { resolution, sourceQuality, codec };
+}
+
+const LANGUAGE_PATTERNS = [
+  ['MULTI', /\bMULTI(?:LINGUAL)?\b/i],
+  ['FR', /\b(?:TRUEFRENCH|VFF|VFQ|VOSTFR|FRENCH|FRAN[CÇ]AIS)\b/i],
+  ['EN', /\b(?:ENGLISH|ENG|INGL[EÉ]S)\b/i],
+  ['ESP', /\b(?:SPANISH|ESPA[NÑ]OL|CASTELLANO|LATINO|LAT)\b/i],
+  ['RUS', /\b(?:RUSSIAN|RUSO|RUS)\b/i],
+  ['DE', /\b(?:GERMAN|DEUTSCH)\b/i],
+  ['IT', /\b(?:ITALIAN|ITALIANO)\b/i],
+  ['PT', /\b(?:PORTUGUESE|PORTUGU[EÊ]S|DUBLADO)\b/i],
+  ['PL', /\b(?:POLISH|PLDUB)\b/i],
+  ['CZ', /\b(?:CZECH|CESKY)\b/i],
+  ['HIN', /\bHINDI\b/i],
+  ['TAM', /\bTAMIL\b/i],
+  ['TEL', /\bTELUGU\b/i],
+  ['KOR', /\bKOREAN\b/i],
+  ['JPN', /\bJAPANESE\b/i],
+  ['CHI', /\b(?:CHINESE|MANDARIN|CANTONESE)\b/i],
+  ['AR', /\bARABIC\b/i],
+  ['TR', /\bTURKISH\b/i],
+  ['NL', /\b(?:DUTCH|FLEMISH)\b/i],
+  ['SWE', /\bSWEDISH\b/i],
+  ['NOR', /\bNORWEGIAN\b/i],
+  ['DAN', /\bDANISH\b/i],
+  ['FIN', /\bFINNISH\b/i],
+  ['UKR', /\bUKRAINIAN\b/i],
+  ['HEB', /\bHEBREW\b/i],
+  ['GRE', /\bGREEK\b/i],
+  ['HUN', /\bHUNGARIAN\b/i],
+  ['RO', /\bROMANIAN\b/i]
+];
+
+const TWO_LETTER_LANG = /(?:^|[^A-Za-z0-9])(EN|FR|ES|DE|IT|PT|RU|PL|CZ|NL|SE|NO|DK|FI|UK|HU|RO|TR|AR|HI|TA|TE|KO|JA|ZH)(?=[^A-Za-z0-9]|$)/g;
+const TWO_LETTER_MAP = {
+  EN: 'EN', FR: 'FR', ES: 'ESP', DE: 'DE', IT: 'IT', PT: 'PT', RU: 'RUS', PL: 'PL', CZ: 'CZ',
+  NL: 'NL', SE: 'SWE', NO: 'NOR', DK: 'DAN', FI: 'FIN', UK: 'UKR', HU: 'HUN', RO: 'RO',
+  TR: 'TR', AR: 'AR', HI: 'HIN', TA: 'TAM', TE: 'TEL', KO: 'KOR', JA: 'JPN', ZH: 'CHI'
+};
+
+function detectLanguages(text) {
+  const source = text || '';
+  const found = [];
+  const add = (code) => {
+    if (code && !found.includes(code)) found.push(code);
+  };
+
+  for (const [code, regex] of LANGUAGE_PATTERNS) {
+    if (regex.test(source)) add(code);
+  }
+
+  TWO_LETTER_LANG.lastIndex = 0;
+  let match;
+  while ((match = TWO_LETTER_LANG.exec(source)) !== null) {
+    add(TWO_LETTER_MAP[match[1]] || match[1]);
+    if (match.index === TWO_LETTER_LANG.lastIndex) TWO_LETTER_LANG.lastIndex++;
+  }
+
+  if (found.includes('MULTI')) {
+    return ['MULTI', ...found.filter((code) => code !== 'MULTI').slice(0, 4)];
+  }
+  return found.slice(0, 5);
+}
+
+function detectSubtitles(text) {
+  const source = text || '';
+  const present = /\bSUBS?\b|\bSUBTITLES?\b|VOSTFR|\bMST\b/i.test(source);
+  const languages = [];
+  const paren = source.match(/(?:SUBS?|SUBTITLES?)\s*[\(\[]([^\)\]]+)[\)\]]/i);
+  if (paren) {
+    for (const code of detectLanguages(paren[1])) {
+      if (!languages.includes(code)) languages.push(code);
+    }
+  }
+  if (/VOSTFR/i.test(source) && !languages.includes('FR')) languages.push('FR');
+  return { present: present || languages.length > 0, languages: languages.slice(0, 5) };
+}
+
+function detectHdr(upper) {
+  const tags = [];
+  if (/\bDOLBY[ .]?VISION\b|\bDOVI\b|\bDV\b/.test(upper)) tags.push('DV');
+  if (/\bHDR10\+/.test(upper)) tags.push('HDR10+');
+  else if (/\bHDR10\b|\bHDR\b/.test(upper)) tags.push('HDR10');
+  if (/\bHLG\b/.test(upper)) tags.push('HLG');
+  return [...new Set(tags)].join(' | ') || null;
+}
+
+function detectAudio(upper) {
+  let format = null;
+  if (/DTS[ ._-]?HD[ ._-]?MA|DTS-HDMA/.test(upper)) format = 'DTS-HD MA';
+  else if (/DTS[ .:]?X\b/.test(upper)) format = 'DTS:X';
+  else if (/TRUE[ ._-]?HD/.test(upper)) format = 'TrueHD';
+  else if (/\bATMOS\b/.test(upper)) format = 'Atmos';
+  else if (/\bEAC3\b|E-AC3|\bDD\+\b|\bDDP/.test(upper)) format = 'EAC3';
+  else if (/\bAC3\b/.test(upper)) format = 'AC3';
+  else if (/\bDTS\b/.test(upper)) format = 'DTS';
+  else if (/\bAAC\b/.test(upper)) format = 'AAC';
+  else if (/\bOPUS\b/.test(upper)) format = 'Opus';
+  else if (/\bFLAC\b/.test(upper)) format = 'FLAC';
+
+  if (format === 'TrueHD' && /\bATMOS\b/.test(upper)) format = 'TrueHD Atmos';
+
+  const channels = upper.match(/\b([257])[.\s]([01])(?![0-9])/);
+  const layout = channels ? `${channels[1]}.${channels[2]}` : null;
+
+  if (format && layout) return `${format} ${layout}`;
+  return format || layout || null;
+}
+
+function detectDuration(text) {
+  let match = text.match(/\b(\d{1,2})\s*h\s*(\d{1,2})\s*m?\b/i);
+  if (match) return `${parseInt(match[1], 10)}h ${String(parseInt(match[2], 10)).padStart(2, '0')}m`;
+
+  match = text.match(/\b(\d{1,2}):(\d{2}):(\d{2})\b/);
+  if (match) return `${parseInt(match[1], 10)}h ${String(parseInt(match[2], 10)).padStart(2, '0')}m`;
+
+  match = text.match(/\b(\d{2,3})\s*min\b/i);
+  if (match) {
+    const total = parseInt(match[1], 10);
+    return `${Math.floor(total / 60)}h ${String(total % 60).padStart(2, '0')}m`;
+  }
+  return null;
+}
+
+function detectPack(upper) {
+  const range = upper.match(/\bS(\d{1,2})\s*-\s*S?(\d{1,2})\b/);
+  if (range) return `S${range[1]}-S${range[2]}`;
+  const named = upper.match(/\b(?:COMPLETE|BOXSET|COLLECTION|TRILOGY|SAGA)\b/);
+  if (named) return named[0];
+  if (/\bPACK\b/.test(upper)) return 'PACK';
+  if (/\bCHAPTERS?\b/.test(upper)) return 'Chapters';
+  return null;
+}
+
+function extractRichMeta(text) {
+  const source = text || '';
+  const upper = source.toUpperCase();
+  return {
+    languages: detectLanguages(source),
+    subtitles: detectSubtitles(source),
+    hdr: detectHdr(upper),
+    audio: detectAudio(upper),
+    duration: detectDuration(source),
+    pack: detectPack(upper)
+  };
 }
 
 function resolutionRank(resolution) {
@@ -187,18 +368,28 @@ function buildKeywordRegexes(csv) {
     .map((keyword) => new RegExp(`(^|[^a-z0-9])${escapeRegExp(keyword)}([^a-z0-9]|$)`, 'i'));
 }
 
-function passesFilters(item, config, excludeRegexes, languageRegexes) {
-  const title = item.title || '';
+function isCached(item, config) {
+  if (config._hasDebridKeys) {
+    if (item.cachedBy && item.cachedBy.length) return true;
+    // All configured services failed: fall back to the free addon cache signal.
+    if (config._cacheCheckFailed) return !!item.freeCached;
+    return false;
+  }
+  return !!item.freeCached;
+}
 
-  if (config.debrid.hideUncached && !(item.cachedBy && item.cachedBy.length)) {
+function passesFilters(item, config, excludeRegexes, languageRegexes) {
+  const text = item.searchText || item.title || '';
+
+  if (config.debrid.hideUncached && !isCached(item, config)) {
     return false;
   }
 
   // Word-boundary matching so "TS" does NOT match "DTS" and "CAM" does not match "Camera".
-  if (excludeRegexes.some((re) => re.test(title))) return false;
-  if (languageRegexes.some((re) => re.test(title))) return false;
+  if (excludeRegexes.some((re) => re.test(text))) return false;
+  if (languageRegexes.some((re) => re.test(text))) return false;
 
-  const rank = resolutionRank(extractMeta(title).resolution);
+  const rank = resolutionRank(extractMeta(text).resolution);
   if (rank != null) {
     const minRank = resolutionRank(config.filters.minResolution);
     const maxRank = resolutionRank(config.filters.maxResolution);
@@ -211,7 +402,7 @@ function passesFilters(item, config, excludeRegexes, languageRegexes) {
 
 function sortItems(items, config) {
   const mode = config.sorting.mode;
-  const cached = (item) => (item.cachedBy && item.cachedBy.length ? 1 : 0);
+  const cached = (item) => (isCached(item, config) ? 1 : 0);
 
   return [...items].sort((a, b) => {
     switch (mode) {
@@ -229,35 +420,77 @@ function sortItems(items, config) {
   });
 }
 
-function buildName(item, config) {
-  const { resolution, source, codec } = extractMeta(item.title);
+function cacheBadges(item, config) {
+  const badges = [];
+
+  if (config.display.showCacheIndicator) {
+    for (const id of item.cachedBy || []) {
+      const definition = DEBRID_SERVICES[id];
+      if (definition) badges.push(definition.badge);
+    }
+    // No keys configured (or every check failed): keep the generic free-addon indicator.
+    if (!badges.length && item.freeCached && (!config._hasDebridKeys || config._cacheCheckFailed)) {
+      badges.push('✓');
+    }
+  }
+
+  if (!badges.length && config.display.showUncachedIndicator && !isCached(item, config)) {
+    badges.push('P2P');
+  }
+
+  return badges.length ? [...new Set(badges)].join(' • ') : null;
+}
+
+function buildName(item, config, meta, rich) {
   const display = config.display;
   const parts = [];
 
-  if (display.showResolution && resolution) parts.push(resolution);
-  if (display.showSourceQuality && source) parts.push(source);
-  if (display.showCodec && codec) parts.push(codec);
+  if (display.showResolution && meta.resolution) parts.push(meta.resolution);
+  if (display.showSourceQuality && meta.sourceQuality) parts.push(meta.sourceQuality);
+  if (display.showCodec && meta.codec) parts.push(meta.codec);
+  if (display.showHdr && rich.hdr) parts.push(rich.hdr);
   if (display.showSize && item.formattedSize) parts.push(item.formattedSize);
   if (display.showSeeders) parts.push(`S:${item.seeders}`);
-  if (display.showCacheIndicator && item.cachedBy && item.cachedBy.length) parts.push('✓');
+
+  const badges = cacheBadges(item, config);
+  if (badges) parts.push(badges);
 
   return parts.length ? parts.join(' | ') : 'DMM';
 }
 
-function buildTitle(item, config) {
-  let title = item.title || '';
-  if (config.display.showFilename && item.filename && !title.includes(item.filename)) {
-    title = `${title}\n${item.filename}`;
+function buildTitle(item, config, rich) {
+  const display = config.display;
+  const lines = [];
+
+  if (item.title) lines.push(item.title);
+
+  const details = [];
+  if (display.showAudioLanguages && rich.languages.length) details.push(`Audio: ${rich.languages.join('/')}`);
+  if (display.showSubtitles && rich.subtitles.present) {
+    details.push(rich.subtitles.languages.length ? `Subs: ${rich.subtitles.languages.join('/')}` : 'Subs');
   }
-  return title;
+  if (display.showAudioFormat && rich.audio) details.push(rich.audio);
+  if (display.showDuration && rich.duration) details.push(rich.duration);
+  if (display.showPackInfo && rich.pack) details.push(rich.pack);
+  if (details.length) lines.push(details.join(' | '));
+
+  if (display.showFilename && item.filename && !(item.title || '').includes(item.filename)) {
+    lines.push(item.filename);
+  }
+
+  return lines.filter(Boolean).join('\n') || 'DMM';
 }
 
 function makeStream(item, config) {
+  const text = item.searchText || item.title || '';
+  const meta = extractMeta(text);
+  const rich = extractRichMeta(text);
+
   const stream = {
-    name: buildName(item, config),
-    title: buildTitle(item, config),
+    name: buildName(item, config, meta, rich),
+    title: buildTitle(item, config, rich),
     behaviorHints: {
-      bingeGroup: `dmm|${item.infoHash}|${item.id}`,
+      bingeGroup: `dmm|${item.infoHash}|${item.fileIdx == null ? '' : item.fileIdx}`,
       filename: item.filename || item.title,
       notWebReady: true
     }
@@ -316,12 +549,39 @@ function makeManifest() {
  * Configure page
  * ------------------------------------------------------------------ */
 
+function escapeHtml(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function makeConfigureHtml(configParam, baseUrl) {
   const config = configParam ? decodeConfig(configParam) : getDefaultConfig();
   const encodedConfig = configParam || Buffer.from(JSON.stringify(config)).toString('base64url');
   const manifestUrl = `/${encodedConfig}/manifest.json`;
   const fullManifestUrl = `${baseUrl}${manifestUrl}`;
   const stremioUrl = `stremio://${fullManifestUrl.replace(/^https?:\/\//, '')}`;
+  const limitValue = config.sorting.limit > 0 ? config.sorting.limit : '';
+
+  const serviceRows = Object.values(DEBRID_SERVICES).map((service) => {
+    const serviceConfig = (config.debrid.services && config.debrid.services[service.id]) || {};
+    const enabled = !!serviceConfig.enabled;
+    const apiKey = serviceConfig.apiKey || '';
+    const placeholder = service.supportsCheck === false
+      ? `${service.label} API key (auto-check unavailable)`
+      : `${service.label} API key`;
+    return `<div class="service-row">
+        <label class="service-enable">
+          <input type="checkbox" name="debrid.services.${service.id}.enabled" ${enabled ? 'checked' : ''}>
+          <span class="svc-badge">${service.badge}</span>
+          <span>${service.label}</span>
+        </label>
+        <input type="password" name="debrid.services.${service.id}.apiKey" value="${escapeHtml(apiKey)}" placeholder="${escapeHtml(placeholder)}" autocomplete="off" spellcheck="false">
+      </div>`;
+  }).join('\n');
 
   return `<!DOCTYPE html>
 <html lang="fr">
@@ -331,7 +591,7 @@ function makeConfigureHtml(configParam, baseUrl) {
   <title>DMM Keyless - Configuration</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0d1117; color: #c9d1d9; line-height: 1.6; padding: 20px; max-width: 800px; margin: 0 auto; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0d1117; color: #c9d1d9; line-height: 1.6; padding: 20px; max-width: 820px; margin: 0 auto; }
     h1 { color: #58a6ff; margin-bottom: 8px; font-size: 1.8rem; }
     .subtitle { color: #8b949e; margin-bottom: 24px; }
     .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 20px; margin-bottom: 20px; }
@@ -341,11 +601,11 @@ function makeConfigureHtml(configParam, baseUrl) {
     label { display: flex; align-items: center; gap: 10px; cursor: pointer; padding: 8px 0; font-size: 0.95rem; }
     label:hover { color: #fff; }
     input[type="checkbox"] { width: 18px; height: 18px; accent-color: #58a6ff; }
-    input[type="text"], input[type="number"], select, textarea {
+    input[type="text"], input[type="password"], input[type="number"], select, textarea {
       background: #0d1117; border: 1px solid #30363d; color: #c9d1d9; padding: 8px 12px; border-radius: 6px;
-      font-size: 0.9rem; width: 100%; max-width: 300px;
+      font-size: 0.9rem; width: 100%; max-width: 320px;
     }
-    input[type="text"]:focus, input[type="number"]:focus, select:focus, textarea:focus {
+    input[type="text"]:focus, input[type="password"]:focus, input[type="number"]:focus, select:focus, textarea:focus {
       outline: none; border-color: #58a6ff; box-shadow: 0 0 0 3px rgba(88, 166, 255, 0.15);
     }
     .row { display: flex; gap: 16px; flex-wrap: wrap; align-items: end; }
@@ -362,12 +622,18 @@ function makeConfigureHtml(configParam, baseUrl) {
     .copy-btn:hover { background: #3d444d; }
     .copy-btn.copied { background: #238636; border-color: #238636; }
     .hint { color: #8b949e; font-size: 0.85rem; margin-top: 4px; }
-    .config-preview { background: #0d1117; border: 1px solid #30363d; border-radius: 6px; padding: 12px; font-family: monospace; font-size: 0.75rem; max-height: 200px; overflow: auto; margin-top: 12px; }
+    .warning { color: #d29922; font-size: 0.85rem; margin-top: 8px; }
+    .config-preview { background: #0d1117; border: 1px solid #30363d; border-radius: 6px; padding: 12px; font-family: monospace; font-size: 0.75rem; max-height: 220px; overflow: auto; margin-top: 12px; }
     select { appearance: none; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%238b949e' stroke-width='2'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 10px center; padding-right: 36px; }
     .toggle-group { display: flex; flex-wrap: wrap; gap: 12px; }
     .toggle-group label { background: #0d1117; border: 1px solid #30363d; border-radius: 6px; padding: 8px 14px; }
     .toggle-group label:hover { border-color: #58a6ff; }
     .toggle-group input[type="checkbox"]:checked + span { color: #58a6ff; }
+    .service-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; padding: 8px 0; border-bottom: 1px solid #21262d; }
+    .service-row:last-child { border-bottom: none; }
+    .service-enable { flex: 0 0 auto; min-width: 190px; padding: 0; }
+    .service-row input[type="password"] { flex: 1; min-width: 220px; max-width: none; }
+    .svc-badge { display: inline-block; min-width: 42px; text-align: center; font-family: monospace; font-weight: 700; color: #3fb950; background: #0d1117; border: 1px solid #238636; border-radius: 4px; padding: 1px 6px; font-size: 0.8rem; }
     @media (max-width: 600px) { .row { flex-direction: column; } .row > div { width: 100%; } }
   </style>
 </head>
@@ -394,13 +660,20 @@ function makeConfigureHtml(configParam, baseUrl) {
       <h2>🎨 Display Options</h2>
       <p class="hint">Choose which information appears in stream titles.</p>
       <div class="toggle-group">
-        <label><input type="checkbox" name="display.showResolution" ${config.display.showResolution ? 'checked' : ''}><span>Resolution (4K, 1080p, 720p...)</span></label>
-        <label><input type="checkbox" name="display.showSourceQuality" ${config.display.showSourceQuality ? 'checked' : ''}><span>Source Quality (REMUX, BDRip, WEB-DL...)</span></label>
-        <label><input type="checkbox" name="display.showCodec" ${config.display.showCodec ? 'checked' : ''}><span>Video Codec (x265/HEVC, x264/AVC, AV1...)</span></label>
+        <label><input type="checkbox" name="display.showResolution" ${config.display.showResolution ? 'checked' : ''}><span>Resolution (4K, 1080p...)</span></label>
+        <label><input type="checkbox" name="display.showSourceQuality" ${config.display.showSourceQuality ? 'checked' : ''}><span>Source Quality (REMUX, BluRay...)</span></label>
+        <label><input type="checkbox" name="display.showCodec" ${config.display.showCodec ? 'checked' : ''}><span>Video Codec (x265, AV1...)</span></label>
+        <label><input type="checkbox" name="display.showHdr" ${config.display.showHdr ? 'checked' : ''}><span>HDR / Dolby Vision (DV, HDR10+)</span></label>
         <label><input type="checkbox" name="display.showSize" ${config.display.showSize ? 'checked' : ''}><span>File Size (GB/MB)</span></label>
         <label><input type="checkbox" name="display.showSeeders" ${config.display.showSeeders ? 'checked' : ''}><span>Seeders Count</span></label>
         <label><input type="checkbox" name="display.showFilename" ${config.display.showFilename ? 'checked' : ''}><span>Release Filename</span></label>
-        <label><input type="checkbox" name="display.showCacheIndicator" ${config.display.showCacheIndicator ? 'checked' : ''}><span>Cache Indicator (✓)</span></label>
+        <label><input type="checkbox" name="display.showAudioLanguages" ${config.display.showAudioLanguages ? 'checked' : ''}><span>Audio Languages (EN/FR/MULTI)</span></label>
+        <label><input type="checkbox" name="display.showSubtitles" ${config.display.showSubtitles ? 'checked' : ''}><span>Subtitles (Subs: EN/FR)</span></label>
+        <label><input type="checkbox" name="display.showAudioFormat" ${config.display.showAudioFormat ? 'checked' : ''}><span>Audio Format (DTS-HD MA, Atmos...)</span></label>
+        <label><input type="checkbox" name="display.showDuration" ${config.display.showDuration ? 'checked' : ''}><span>Duration</span></label>
+        <label><input type="checkbox" name="display.showPackInfo" ${config.display.showPackInfo ? 'checked' : ''}><span>Pack / Multi-file</span></label>
+        <label><input type="checkbox" name="display.showCacheIndicator" ${config.display.showCacheIndicator ? 'checked' : ''}><span>Cache Badges (RD+, AD+, ✓)</span></label>
+        <label><input type="checkbox" name="display.showUncachedIndicator" ${config.display.showUncachedIndicator ? 'checked' : ''}><span>Uncached Indicator (P2P)</span></label>
       </div>
     </div>
 
@@ -418,28 +691,22 @@ function makeConfigureHtml(configParam, baseUrl) {
         </div>
         <div>
           <label for="streamLimit">Max Streams</label>
-          <input type="number" id="streamLimit" name="sorting.limit" min="10" max="500" step="10" value="${config.sorting.limit}">
+          <input type="number" id="streamLimit" name="sorting.limit" min="0" max="500" step="10" value="${limitValue}" placeholder="Unlimited">
         </div>
       </div>
-      <p class="hint">Set to 100-200 for best performance. Lower = faster loading in Stremio.</p>
+      <p class="hint">Leave empty for unlimited (returns every filtered result). A value of 100-200 keeps Stremio fast.</p>
     </div>
 
     <div class="card">
-      <h2>☁️ Debrid / Cache</h2>
-      <p class="hint">Configure cache indicators and filtering. Note: Free addons (Torrentio/Peerflix) primarily expose Real-Debrid cache.</p>
-      <div class="toggle-group">
-        <label><input type="checkbox" name="debrid.showRealDebrid" ${config.debrid.showRealDebrid ? 'checked' : ''}><span>Real-Debrid ✓</span></label>
-        <label><input type="checkbox" name="debrid.showAllDebrid" ${config.debrid.showAllDebrid ? 'checked' : ''}><span>AllDebrid</span></label>
-        <label><input type="checkbox" name="debrid.showTorBox" ${config.debrid.showTorBox ? 'checked' : ''}><span>TorBox</span></label>
-        <label><input type="checkbox" name="debrid.showPremiumize" ${config.debrid.showPremiumize ? 'checked' : ''}><span>Premiumize</span></label>
-        <label><input type="checkbox" name="debrid.showDebridLink" ${config.debrid.showDebridLink ? 'checked' : ''}><span>Debrid-Link</span></label>
-        <label><input type="checkbox" name="debrid.showOffcloud" ${config.debrid.showOffcloud ? 'checked' : ''}><span>Offcloud</span></label>
-        <label><input type="checkbox" name="debrid.showHighway" ${config.debrid.showHighway ? 'checked' : ''}><span>Highway</span></label>
-      </div>
+      <h2>☁️ Debrid Services &amp; API Keys</h2>
+      <p class="hint">Add one or more API keys to verify instant availability per service. Badges show exactly where each stream is cached (RD+, AD+, TB+...).</p>
+      ${serviceRows}
       <div class="toggle-group" style="margin-top: 12px;">
-        <label><input type="checkbox" name="debrid.hideUncached" ${config.debrid.hideUncached ? 'checked' : ''}><span>Hide uncached streams (only show ✓)</span></label>
+        <label><input type="checkbox" name="debrid.hideUncached" ${config.debrid.hideUncached ? 'checked' : ''}><span>Hide uncached streams (cached only)</span></label>
         <label><input type="checkbox" name="debrid.prioritizeCached" ${config.debrid.prioritizeCached ? 'checked' : ''}><span>Prioritize cached in sorting</span></label>
       </div>
+      <p class="hint">When unchecked, both cached and uncached (P2P) streams are returned. When checked, only confirmed cached streams are kept (falls back to the free addon signal if no key is set).</p>
+      <p class="warning">⚠️ API keys are stored inside the manifest URL. Keep your addon URL private and do not share it.</p>
     </div>
 
     <div class="card">
@@ -468,12 +735,12 @@ function makeConfigureHtml(configParam, baseUrl) {
       </div>
       <div class="section">
         <label for="excludeKeywords">Exclude Keywords (comma-separated)</label>
-        <input type="text" id="excludeKeywords" name="filters.excludeKeywords" value="${config.filters.excludeKeywords}" placeholder="CAM, TS, 3D, SCREENER...">
+        <input type="text" id="excludeKeywords" name="filters.excludeKeywords" value="${escapeHtml(config.filters.excludeKeywords)}" placeholder="CAM, TS, 3D, SCREENER...">
         <p class="hint">Whole-word match: "TS" will not remove "DTS". Streams containing these words will be hidden.</p>
       </div>
       <div class="section">
         <label for="languageExclude">Exclude Languages (comma-separated)</label>
-        <input type="text" id="languageExclude" name="filters.languageExclude" value="${config.filters.languageExclude}" placeholder="HINDI, TAMIL, KOREAN...">
+        <input type="text" id="languageExclude" name="filters.languageExclude" value="${escapeHtml(config.filters.languageExclude)}" placeholder="HINDI, TAMIL, KOREAN...">
         <p class="hint">Streams with these language indicators will be filtered out.</p>
       </div>
       <div class="row">
@@ -493,25 +760,31 @@ function makeConfigureHtml(configParam, baseUrl) {
 
   <div class="card">
     <h2>📦 Current Config (JSON)</h2>
-    <div class="config-preview" id="configPreview">${JSON.stringify(config, null, 2)}</div>
+    <div class="config-preview" id="configPreview">${escapeHtml(JSON.stringify(config, null, 2))}</div>
   </div>
 
   <script>
-    function getFormConfig() {
-      const form = document.getElementById('configForm');
-      const data = new FormData(form);
-      const config = getDefaultConfig();
-      for (const [key, value] of data.entries()) {
-        setNested(config, key, value);
-      }
-      return config;
-    }
-
     function getDefaultConfig() {
       return {
-        display: { showResolution: true, showSourceQuality: true, showCodec: true, showSize: true, showSeeders: true, showFilename: true, showCacheIndicator: true },
+        display: {
+          showResolution: true, showSourceQuality: true, showCodec: true, showSize: true,
+          showSeeders: true, showFilename: true, showCacheIndicator: true, showUncachedIndicator: false,
+          showAudioLanguages: true, showSubtitles: true, showHdr: true, showAudioFormat: true,
+          showDuration: true, showPackInfo: true
+        },
         sorting: { mode: 'cache-seeders', limit: 100 },
-        debrid: { showRealDebrid: true, showAllDebrid: false, showTorBox: false, showPremiumize: false, showDebridLink: false, showOffcloud: false, showHighway: false, hideUncached: false, prioritizeCached: true },
+        debrid: {
+          hideUncached: false, prioritizeCached: true,
+          services: {
+            realdebrid: { enabled: true, apiKey: '' },
+            alldebrid: { enabled: false, apiKey: '' },
+            torbox: { enabled: false, apiKey: '' },
+            premiumize: { enabled: false, apiKey: '' },
+            debridlink: { enabled: false, apiKey: '' },
+            offcloud: { enabled: false, apiKey: '' },
+            highway: { enabled: false, apiKey: '' }
+          }
+        },
         filters: { minResolution: '', maxResolution: '', excludeKeywords: 'CAM,TS,TC,SCREENER,3D,HDCAM,WORKPRINT', languageExclude: '', timeoutMs: 7000 }
       };
     }
@@ -520,22 +793,36 @@ function makeConfigureHtml(configParam, baseUrl) {
       const keys = path.split('.');
       let current = obj;
       for (let i = 0; i < keys.length - 1; i++) {
+        if (!current[keys[i]] || typeof current[keys[i]] !== 'object') current[keys[i]] = {};
         current = current[keys[i]];
       }
-      const lastKey = keys[keys.length - 1];
-      if (value === 'on') current[lastKey] = true;
-      else if (value === 'off' || value === '') current[lastKey] = false;
-      else if (!isNaN(value) && value !== '') current[lastKey] = Number(value);
-      else current[lastKey] = value;
+      current[keys[keys.length - 1]] = value;
+    }
+
+    function collectConfig() {
+      const form = document.getElementById('configForm');
+      const config = getDefaultConfig();
+      for (const el of form.querySelectorAll('[name]')) {
+        let value;
+        if (el.type === 'checkbox') value = el.checked;
+        else if (el.type === 'number') value = el.value === '' ? null : Number(el.value);
+        else value = el.value.trim();
+        setNested(config, el.name, value);
+      }
+      if (config.sorting.limit == null || Number.isNaN(config.sorting.limit) || config.sorting.limit <= 0) config.sorting.limit = 0;
+      if (config.filters.timeoutMs == null || Number.isNaN(config.filters.timeoutMs) || config.filters.timeoutMs <= 0) config.filters.timeoutMs = 7000;
+      return config;
     }
 
     function encodeConfig(config) {
-      return btoa(JSON.stringify(config)).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=/g, '');
+      const json = JSON.stringify(config);
+      const b64 = btoa(unescape(encodeURIComponent(json)));
+      return b64.replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
     }
 
     document.getElementById('configForm').addEventListener('submit', (e) => {
       e.preventDefault();
-      const config = getFormConfig();
+      const config = collectConfig();
       const encoded = encodeConfig(config);
       const origin = window.location.origin;
       const newUrl = origin + '/' + encoded + '/manifest.json';
@@ -563,17 +850,20 @@ function makeConfigureHtml(configParam, baseUrl) {
 
     function populateForm(config) {
       const form = document.getElementById('configForm');
-      for (const [key, value] of Object.entries(config)) {
-        if (typeof value === 'object') {
-          for (const [subKey, subValue] of Object.entries(value)) {
-            const input = form.querySelector('[name="' + key + '.' + subKey + '"]');
-            if (input) {
-              if (input.type === 'checkbox') input.checked = subValue;
-              else input.value = subValue;
-            }
+      const walk = (obj, prefix) => {
+        for (const [key, value] of Object.entries(obj)) {
+          const path = prefix ? prefix + '.' + key : key;
+          if (value && typeof value === 'object' && !Array.isArray(value)) {
+            walk(value, path);
+          } else {
+            const el = form.elements.namedItem(path);
+            if (!el) continue;
+            if (el.type === 'checkbox') el.checked = !!value;
+            else el.value = value == null ? '' : value;
           }
         }
-      }
+      };
+      walk(config, '');
     }
 
     function showToast(msg) {
@@ -653,7 +943,14 @@ async function handleStreamRequest(req, res, config, configParam) {
     }
 
     const timeoutMs = Math.min(Math.max(Number(config.filters.timeoutMs) || 7000, 2000), 15000);
-    console.log(`[stream] ${label} ${type}/${id} timeout=${timeoutMs}ms sort=${config.sorting.mode} limit=${config.sorting.limit} hideUncached=${config.debrid.hideUncached}`);
+    const enabledServices = getEnabledDebridServices(config);
+    const checkableServices = enabledServices.filter(
+      (service) => service.service.supportsCheck !== false && typeof service.service.check === 'function'
+    );
+    config._hasDebridKeys = checkableServices.length > 0;
+    const limit = resolveLimit(config.sorting.limit);
+
+    console.log(`[stream] ${label} ${type}/${id} timeout=${timeoutMs}ms sort=${config.sorting.mode} limit=${limit == null ? 'unlimited' : limit} hideUncached=${config.debrid.hideUncached} keys=[${checkableServices.map((service) => service.id).join(',')}]`);
 
     const settled = await Promise.allSettled(
       ADDONS.map(async (addon) => {
@@ -676,16 +973,50 @@ async function handleStreamRequest(req, res, config, configParam) {
     }
 
     const merged = mergeItems(all);
+
+    // Debrid cache verification (only when API keys are configured)
+    let cacheMap = new Map();
+    let checkedServices = [];
+    if (checkableServices.length) {
+      const uniqueHashes = [...new Set(merged.map((item) => item.infoHash).filter(Boolean))].slice(0, 300);
+      const budget = Math.max(1500, Math.min(timeoutMs - 500, 4500));
+      const cacheResult = await checkCacheForHashes(uniqueHashes, checkableServices, budget);
+      cacheMap = cacheResult.map;
+      checkedServices = cacheResult.checkedServices || [];
+    }
+
+    const cacheCheckFailed = checkableServices.length > 0
+      && checkedServices.length > 0
+      && checkedServices.every((service) => service.error);
+    const rdConfigured = checkableServices.some((service) => service.id === 'realdebrid');
+    const rdError = checkedServices.some((service) => service.id === 'realdebrid' && service.error);
+    const rdFallback = rdConfigured && (cacheCheckFailed || rdError);
+    config._cacheCheckFailed = cacheCheckFailed;
+
+    for (const item of merged) {
+      const services = cacheMap.get(item.infoHash);
+      item.cachedBy = services ? [...services] : [];
+      if (rdFallback && item.freeCached && item.freeCachedService === 'realdebrid' && !item.cachedBy.includes('realdebrid')) {
+        item.cachedBy.push('realdebrid');
+      }
+    }
+
     const excludeRegexes = buildKeywordRegexes(config.filters.excludeKeywords);
     const languageRegexes = buildKeywordRegexes(config.filters.languageExclude);
 
+    const cachedCount = merged.filter((item) => isCached(item, config)).length;
     let filtered = merged.filter((item) => passesFilters(item, config, excludeRegexes, languageRegexes));
     filtered = sortItems(filtered, config);
-    if (config.sorting.limit > 0) filtered = filtered.slice(0, config.sorting.limit);
+    const filteredCount = filtered.length;
+    if (limit != null) filtered = filtered.slice(0, limit);
 
     const streams = filtered.map((item) => makeStream(item, config));
 
-    console.log(`[stream] ${label} sources[${perSource.join(', ')}] merged=${merged.length} filtered=${filtered.length} returned=${streams.length} in ${Date.now() - startedAt}ms`);
+    const cacheSummary = checkedServices
+      .map((service) => (service.error ? `${service.id}:err(${service.error})` : `${service.id}:${service.cached}`))
+      .join(',');
+
+    console.log(`[stream] ${label} sources[${perSource.join(', ')}] merged=${merged.length} cached=${cachedCount} cache[${cacheSummary}] filtered=${filteredCount} returned=${streams.length} in ${Date.now() - startedAt}ms`);
 
     res.json({ streams });
   } catch (err) {

@@ -169,6 +169,40 @@ function parseStreams(body, source, fallbackTitle, rdSelected, cachedOnly, seaso
   }
 }
 
+const FREE_CACHE_PREFIX = {
+  RD: 'realdebrid',
+  AD: 'alldebrid',
+  TB: 'torbox',
+  PM: 'premiumize',
+  DL: 'debridlink',
+  OC: 'offcloud',
+  HW: 'highway'
+};
+
+function detectFreeCacheService(name) {
+  const match = (name || '').match(/^\s*\[([A-Z]{2})\+\]/i);
+  if (!match) return null;
+  return FREE_CACHE_PREFIX[match[1].toUpperCase()] || null;
+}
+
+function extractFileIdx(url, hash, stream) {
+  if (Number.isInteger(stream.fileIdx)) return stream.fileIdx;
+  if (!url || !hash) return null;
+  const segments = url.split('/');
+  const hashIndex = segments.findIndex((segment) => segment.toLowerCase() === hash);
+  if (hashIndex < 0) return null;
+  const next = segments[hashIndex + 1];
+  if (next === 'null') {
+    const candidate = parseInt(segments[hashIndex + 2], 10);
+    return Number.isInteger(candidate) ? candidate : null;
+  }
+  if (/^\d+$/.test(next || '')) {
+    const candidate = parseInt(next, 10);
+    return Number.isInteger(candidate) ? candidate : null;
+  }
+  return null;
+}
+
 function parseStreamItem(stream, source, fallbackTitle, rdSelected, cachedOnly, seasonOnly) {
   const name = stream.name || '';
   const rawTitle = stream.title || '';
@@ -184,8 +218,16 @@ function parseStreamItem(stream, source, fallbackTitle, rdSelected, cachedOnly, 
   const hash = (stream.infoHash || url.match(REGEX.HASH_IN_URL)?.[1] || '').toLowerCase();
   if (!REGEX.HEX_HASH.test(hash)) return null;
 
-  const cached = name.toLowerCase().startsWith('[rd+]');
-  if (cachedOnly && !cached) return null;
+  const freeCachedService = detectFreeCacheService(name);
+  const freeCached = !!freeCachedService;
+
+  const nameLines = name.split('\n').map((line) => line.trim()).filter(Boolean);
+  const nameExtra = nameLines.slice(1).join(' ');
+  const nameFirstLine = (nameLines[0] || '')
+    .replace(/^\s*\[[^\]]*\]\s*/, '')
+    .replace(/\b(Torrentio|Peerflix)\b/gi, '')
+    .trim();
+  const nameMeta = [nameFirstLine, nameExtra].filter(Boolean).join(' ');
 
   const seeders = parseInt(metadata.match(REGEX.SEEDERS)?.[1] || '0');
   const sizeText = metadata.match(REGEX.SIZE)?.[1];
@@ -207,7 +249,9 @@ function parseStreamItem(stream, source, fallbackTitle, rdSelected, cachedOnly, 
     title: displayTitle,
     filename: filename || '',
     infoHash: hash,
-    fileIdx: Number.isInteger(stream.fileIdx) ? stream.fileIdx : null,
+    fileIdx: extractFileIdx(url, hash, stream),
+    nameMeta,
+    searchText: `${title} ${nameMeta} ${filename}`.trim(),
     sizeBytes,
     formattedSize: formatSize(sizeBytes),
     seeders: Math.max(0, seeders),
@@ -218,13 +262,15 @@ function parseStreamItem(stream, source, fallbackTitle, rdSelected, cachedOnly, 
     sourceName: source.name,
     uploadDateMillis: 0,
     isRss: true,
-    cachedBy: rdSelected && cached ? ['real-debrid'] : [],
-    cacheCheckedBy: rdSelected ? ['real-debrid'] : []
+    freeCached,
+    freeCachedService,
+    cachedBy: [],
+    cacheCheckedBy: []
   };
 }
 
 function matchesSeason(title, season) {
-  return new RegExp(`(?i)(?<![a-z0-9])(?:s|season|saison)\\s*0?${season}(?!\\d)`).test(title);
+  return new RegExp(`(?<![a-z0-9])(?:s|season|saison)\\s*0?${season}(?!\\d)`, 'i').test(title);
 }
 
 function mergeItems(items) {
