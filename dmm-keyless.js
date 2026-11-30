@@ -1,6 +1,7 @@
 const ADDONS = [
-  { name: 'Torrentio', baseUrl: 'https://torrentio.strem.fun' },
-  { name: 'Peerflix', baseUrl: 'https://addon.peerflix.mov' }
+  { name: 'Torrentio', baseUrl: 'https://torrentio.strem.fun', providerConfig: true },
+  { name: 'Peerflix', baseUrl: 'https://addon.peerflix.mov', providerConfig: true },
+  { name: 'TorrentsDB', baseUrl: 'https://torrentsdb.com', providerConfig: false }
 ];
 
 const REGEX = {
@@ -124,12 +125,33 @@ function selectTitle(results, query) {
   return relevant[0];
 }
 
-function buildStreamUrl(addonBaseUrl, imdbId, type, season, episode) {
+function buildStreamUrl(addonBaseUrl, imdbId, type, season, episode, providerConfig = true) {
   const kind = (type === 'show' || type === 'series') ? 'series' : 'movie';
   const id = (kind === 'series' && season != null && episode != null)
     ? `${imdbId}:${season}:${episode}`
     : imdbId;
-  return `${addonBaseUrl.replace(/\/$/, '')}/realdebrid=real-debrid-key/stream/${kind}/${id}.json`;
+  const configured = providerConfig ? '/realdebrid=real-debrid-key' : '';
+  return `${addonBaseUrl.replace(/\/$/, '')}${configured}/stream/${kind}/${id}.json`;
+}
+
+function buildStreamRequests(addon, imdbId, type, season, episode) {
+  const requests = [];
+  if (addon.providerConfig !== false) {
+    requests.push({
+      addon,
+      configured: true,
+      url: buildStreamUrl(addon.baseUrl, imdbId, type, season, episode, true)
+    });
+  }
+  // The plain endpoint returns *every* indexed torrent. The provider-configured
+  // endpoint only keeps the provider's cached subset, so querying both recovers
+  // torrents that DMM shows but the cached-only view hides.
+  requests.push({
+    addon,
+    configured: false,
+    url: buildStreamUrl(addon.baseUrl, imdbId, type, season, episode, false)
+  });
+  return requests;
 }
 
 function normalizeNumber(raw) {
@@ -345,6 +367,13 @@ function mergeItems(items) {
       merged.set(item.id, {
         ...existing,
         seeders: Math.max(existing.seeders, item.seeders),
+        sizeBytes: existing.sizeBytes || item.sizeBytes,
+        formattedSize: existing.formattedSize && existing.formattedSize !== '0 B'
+          ? existing.formattedSize
+          : item.formattedSize,
+        filename: existing.filename || item.filename,
+        freeCached: existing.freeCached || item.freeCached,
+        freeCachedService: existing.freeCachedService || item.freeCachedService,
         cachedBy: [...new Set([...existing.cachedBy, ...item.cachedBy])],
         cacheCheckedBy: [...new Set([...existing.cacheCheckedBy, ...item.cacheCheckedBy])]
       });
@@ -354,4 +383,4 @@ function mergeItems(items) {
     .sort((a, b) => b.seeders - a.seeders || b.sizeBytes - a.sizeBytes);
 }
 
-export { ADDONS, cleanQuery, titleQueries, parseSeasonEpisode, buildTitleSearchUrl, parseTitleResults, selectTitle, buildStreamUrl, parseStreams, parseStreamsDetailed, mergeItems, parseSize, formatSize };
+export { ADDONS, cleanQuery, titleQueries, parseSeasonEpisode, buildTitleSearchUrl, parseTitleResults, selectTitle, buildStreamUrl, buildStreamRequests, parseStreams, parseStreamsDetailed, mergeItems, parseSize, formatSize };

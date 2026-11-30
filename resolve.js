@@ -1,4 +1,5 @@
 import fetch from 'node-fetch';
+import { HttpsProxyAgent } from 'https-proxy-agent';
 import { createHash } from 'crypto';
 
 // Mask API keys in logs - show only last 4 chars
@@ -51,80 +52,88 @@ function isHash(value) {
   return /^[0-9a-f]{40}$/i.test(String(value || ''));
 }
 
-async function fetchJson(url, options, timeoutMs, label, maxRetries = 1) {
-  // Proxy support via environment variable
-  const proxyUrl = process.env.HTTP_PROXY || process.env.HTTPS_PROXY || process.env.ALL_PROXY;
-  const fetchOptions = { ...options, signal: controller.signal };
-  if (proxyUrl) {
-    // Note: node-fetch doesn't support proxy natively; this is a placeholder
-    // For production, use a proper proxy agent like 'proxy-agent' or 'https-proxy-agent'
-    // fetchOptions.agent = new HttpsProxyAgent(proxyUrl);
+let proxyAgent;
+let proxyChecked = false;
+
+function getProxyAgent() {
+  if (proxyChecked) return proxyAgent;
+  proxyChecked = true;
+  const proxyUrl = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.ALL_PROXY;
+  if (!proxyUrl) return undefined;
+  try {
+    proxyAgent = new HttpsProxyAgent(proxyUrl);
+    console.log('[resolve] Using proxy from environment');
+  } catch (err) {
+    console.error(`[resolve] Invalid proxy URL: ${err && err.message ? err.message : err}`);
+    proxyAgent = undefined;
   }
-  
+  return proxyAgent;
+}
+
+function errorMessage(err) {
+  return err && err.message ? err.message : String(err);
+}
+
+function isRateLimited(err) {
+  return /429|rate limit|too many requests/i.test(errorMessage(err));
+}
+
+function isTransient(err) {
+  return /timeout|timed out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|socket hang up|network/i
+    .test(errorMessage(err));
+}
+
+async function fetchJson(url, options, timeoutMs, label) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(1000, timeoutMs));
-  let lastError = null;
-  
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      const res = await fetch(url, { ...options, signal: controller.signal });
-      
-      // Log response for 451 errors
-      if (res.status === 451) {
-        const body = await res.text();
-        console.error(`[${label}] HTTP 451 - URL: ${url} | Body: ${body.substring(0, 500)}`);
-        throw new Error(`${label} unavailable for legal reasons (451)`);
-      }
-      
-      if (res.status === 401 || res.status === 403) throw new Error(`${label} rejected (${res.status})`);
-      if (res.status === 404) throw new Error(`${label} not found (404)`);
-      
-      if (res.status === 429) {
-        const retryAfter = res.headers.get('Retry-After');
-        const waitMs = retryAfter ? Math.min(parseInt(retryAfter) * 1000, 2000) : 500;
-        if (attempt < maxRetries) {
-          console.log(`[${label}] Rate limited (429), waiting ${waitMs}ms before retry (attempt ${attempt + 1}/${maxRetries + 1})`);
-          await new Promise(r => setTimeout(r, waitMs));
-          continue;
-        }
-        throw new Error(`${label} rate limited (429)`);
-      }
-      
-      if (!res.ok) throw new Error(`${label} HTTP ${res.status}`);
-      const text = await res.text();
-      if (!text) return {};
-      try {
-        return JSON.parse(text);
-      } catch {
-        throw new Error(`${label} returned invalid JSON`);
-      }
-    } catch (err) {
-      if (err.name === 'AbortError') throw new Error(`${label} timeout (${timeoutMs}ms)`);
-      // Don't retry on non-429 errors (including 451)
-      if (!err.message.includes('429') && !err.message.includes('rate limit')) {
-        throw err;
-      }
-      // For 429, continue to retry if attempts left
-      if (attempt < maxRetries) {
-        const waitMs = Math.min(500 * (attempt + 1), 1000);
-        console.log(`[${label}] Rate limited (429), waiting ${waitMs}ms before retry (attempt ${attempt + 1}/${maxRetries + 1})`);
-        await new Promise(r => setTimeout(r, waitMs));
-        continue;
-      }
-      throw err;
+  const agent = getProxyAgent();
+  try {
+    const res = await fetch(url, {
+      ...options,
+      ...(agent ? { agent } : {}),
+      signal: controller.signal
+    });
+
+    if (res.status === 451) {
+      const body = await res.text().catch(() => '');
+      console.error(`[${label}] HTTP 451 - URL: ${url} | Body: ${body.substring(0, 300)}`);
+      throw new Error(`${label} unavailable for legal reasons (451)`);
     }
+    if (res.status === 401 || res.status === 403) throw new Error(`${label} rejected (${res.status})`);
+    if (res.status === 404) throw new Error(`${label} not found (404)`);
+    if (res.status === 429) {
+      const retryAfter = res.headers.get('retry-after');
+      const suffix = retryAfter ? ` (retry-after ${retryAfter})` : '';
+      throw new Error(`${label} rate limited (429)${suffix}`);
+    }
+    if (!res.ok) throw new Error(`${label} HTTP ${res.status}`);
+
+    const text = await res.text();
+    if (!text) return {};
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error(`${label} returned invalid JSON`);
+    }
+  } catch (err) {
+    if (err.name === 'AbortError') throw new Error(`${label} timeout (${timeoutMs}ms)`);
+    throw err;
+  } finally {
+    clearTimeout(timer);
   }
-  throw lastError;
 }
 
 async function pollUntil(fn, { timeoutMs, intervalMs = 1500, label }) {
-  const deadline = Date.now() + Math.max(2000, timeoutMs);
+  const deadline = Date.now() + Math.max(1500, timeoutMs);
   let lastError = null;
   while (Date.now() < deadline) {
     try {
       const value = await fn();
       if (value) return value;
     } catch (err) {
+      // Only retry transient failures. Legal blocks (451), auth errors and
+      // explicit provider errors must fail fast so /play answers immediately.
+      if (!isTransient(err)) throw err;
       lastError = err;
     }
     const remaining = deadline - Date.now();
@@ -507,6 +516,10 @@ export function supportsResolve(serviceId) {
 // In-flight deduplication map: cacheKey -> Promise<url>
 const inFlightMap = new Map();
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export async function resolveDebridStream({ serviceId, apiKey, infoHash, fileIdx, filename, timeoutMs }) {
   const hash = String(infoHash || '').toLowerCase();
   if (!supportsResolve(serviceId)) throw new Error(`Unsupported debrid service: ${serviceId}`);
@@ -515,75 +528,89 @@ export async function resolveDebridStream({ serviceId, apiKey, infoHash, fileIdx
 
   const idx = Number.isInteger(fileIdx) && fileIdx >= 0 ? fileIdx : null;
   const cacheKey = `${serviceId}:${keyHash(apiKey)}:${hash}:${idx == null ? 'null' : idx}`;
-  
+
   // Check cache first (only positive cache - successful URLs)
   const cached = cacheGet(resolveCache, cacheKey);
   if (cached) {
     console.log(`[resolve] Cache HIT for ${serviceId}/${hash}/${idx}`);
     return cached;
   }
-  
-  // Check for in-flight request (deduplication)
-  if (inFlightMap.has(cacheKey)) {
+
+  // Deduplicate concurrent resolutions of the same stream.
+  const existing = inFlightMap.get(cacheKey);
+  if (existing) {
     console.log(`[resolve] In-flight request found for ${serviceId}/${hash}/${idx}, waiting...`);
-    return inFlightMap.get(cacheKey);
+    return existing;
   }
-  
+
   console.log(`[resolve] Cache MISS for ${serviceId}/${hash}/${idx}, resolving... (apiKey: ${maskApiKey(apiKey)})`);
-  
-  // Create in-flight promise
-  const inFlightPromise = (async () => {
-    const budget = Math.max(5000, Math.min(Number(timeoutMs) || 20000, 60000));
+
+  const budget = Math.max(5000, Math.min(Number(timeoutMs) || 15000, 30000));
+  const deadline = Date.now() + budget;
+
+  const task = (async () => {
     let lastError = null;
-    const maxRetries = 2; // Retry once on 429
-    
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+
+    // One quick retry max, and only for 429. 451/401/403 fail immediately.
+    for (let attempt = 0; attempt <= 1; attempt++) {
+      const remaining = deadline - Date.now();
+      if (remaining < 1000) break;
       try {
         const url = await RESOLVERS[serviceId]({
           apiKey,
           infoHash: hash,
           fileIdx: idx,
           filename,
-          timeoutMs: budget
+          timeoutMs: remaining
         });
         if (!url) throw new Error('Resolver returned no URL');
-        
+
         // Only cache successful URLs (positive cache)
         cacheSet(resolveCache, cacheKey, url, RESOLVE_TTL);
         console.log(`[resolve] Resolved ${serviceId}/${hash}/${idx} -> ${url.substring(0, 80)}...`);
         return url;
       } catch (err) {
         lastError = err;
-        const message = err && err.message ? err.message : String(err);
-        console.error(`[resolve] ERROR ${serviceId}/${hash}/${idx} (attempt ${attempt + 1}/${maxRetries + 1}): ${message}`);
-        
-        // Check if we should retry on 429
-        const is429 = message.includes('429') || message.includes('rate limit') || message.includes('Too Many Requests');
-        if (is429 && attempt < maxRetries) {
-          const waitMs = 1000 * (attempt + 1); // 1s, 2s
-          console.log(`[resolve] Rate limited (429), waiting ${waitMs}ms before retry...`);
-          await new Promise(r => setTimeout(r, waitMs));
-          continue; // Retry
+        const message = errorMessage(err);
+        console.error(`[resolve] ERROR ${serviceId}/${hash}/${idx} (attempt ${attempt + 1}/2): ${message}`);
+
+        if (isRateLimited(err) && attempt === 0) {
+          const waitMs = Math.min(500, Math.max(0, deadline - Date.now()));
+          if (waitMs > 0) {
+            console.log(`[resolve] Rate limited (429), retrying once in ${waitMs}ms...`);
+            await sleep(waitMs);
+            continue;
+          }
         }
-        // Don't cache errors - break and throw
         break;
       }
     }
-    
-    // If we get here, all retries failed
-    throw lastError;
+
+    throw lastError || new Error(`${serviceId}: resolution timed out`);
   })();
-  
-  inFlightMap.set(cacheKey, inFlightPromise);
-  
-  try {
-    const url = await inFlightPromise;
-    return url;
-  } finally {
-    inFlightMap.delete(cacheKey);
-  }
+
+  inFlightMap.set(cacheKey, task);
+  // Always clean up, on success and on error, so failed resolutions do not
+  // leave a rejected promise stuck in the map for later requests.
+  task.then(
+    () => { if (inFlightMap.get(cacheKey) === task) inFlightMap.delete(cacheKey); },
+    () => { if (inFlightMap.get(cacheKey) === task) inFlightMap.delete(cacheKey); }
+  );
+  return task;
 }
 
 export function __resetResolveCacheForTests() {
   resolveCache.clear();
+  inFlightMap.clear();
+}
+
+export function __resolveStateForTests() {
+  return { cached: resolveCache.size, inFlight: inFlightMap.size };
+}
+
+export function __setResolverForTests(serviceId, resolver) {
+  const previous = RESOLVERS[serviceId];
+  if (resolver) RESOLVERS[serviceId] = resolver;
+  else delete RESOLVERS[serviceId];
+  return previous;
 }

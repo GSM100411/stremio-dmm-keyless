@@ -6,7 +6,7 @@ import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import {
   ADDONS,
-  buildStreamUrl,
+  buildStreamRequests,
   parseStreamsDetailed,
   mergeItems
 } from './dmm-keyless.js';
@@ -59,7 +59,7 @@ function getDefaultConfig() {
     },
     sorting: {
       mode: 'cache-seeders',
-      limit: 100
+      limit: 0
     },
     debrid: {
       hideUncached: false,
@@ -117,7 +117,7 @@ function decodeConfig(configParam) {
     return defaults;
   }
 
-  console.log('[DMM] decodeConfig input:', configParam.substring(0, 50) + '...');
+  console.log('[DMM] decodeConfig input length:', configParam.length);
   let raw = configParam;
   try {
     raw = decodeURIComponent(configParam);
@@ -129,10 +129,13 @@ function decodeConfig(configParam) {
   try {
     const b64 = raw.replace(/-/g, '+').replace(/_/g, '/');
     const json = Buffer.from(b64, 'base64').toString('utf-8');
-    console.log('[DMM] decodeConfig decoded JSON:', json.substring(0, 100));
+    console.log('[DMM] decodeConfig decoded JSON length:', json.length);
     if (json.trim().startsWith('{')) {
       const merged = deepMerge(defaults, JSON.parse(json));
-      console.log('[DMM] decodeConfig merged services:', JSON.stringify(merged.debrid.services, null, 2));
+      console.log('[DMM] decodeConfig services:', Object.entries(merged.debrid.services || {})
+        .filter(([, value]) => value && value.enabled)
+        .map(([id, value]) => `${id}:${value.apiKey ? 'SET' : 'EMPTY'}`)
+        .join(',') || 'none');
       return merged;
     }
   } catch (e) {
@@ -143,7 +146,10 @@ function decodeConfig(configParam) {
   try {
     if (raw.trim().startsWith('{')) {
       const merged = deepMerge(defaults, JSON.parse(raw));
-      console.log('[DMM] decodeConfig fallback merged services:', JSON.stringify(merged.debrid.services, null, 2));
+      console.log('[DMM] decodeConfig fallback services:', Object.entries(merged.debrid.services || {})
+        .filter(([, value]) => value && value.enabled)
+        .map(([id, value]) => `${id}:${value.apiKey ? 'SET' : 'EMPTY'}`)
+        .join(',') || 'none');
       return merged;
     }
   } catch (e) {
@@ -177,7 +183,9 @@ function getEnabledDebridServices(config) {
   console.log('[DMM] getEnabledDebridServices: servicesConfig keys:', Object.keys(servicesConfig));
   for (const [id, definition] of Object.entries(DEBRID_SERVICES)) {
     const serviceConfig = servicesConfig[id];
-    console.log('[DMM] Checking service:', id, 'config:', serviceConfig);
+    console.log('[DMM] Checking service:', id, 'config:', serviceConfig
+      ? { enabled: !!serviceConfig.enabled, apiKey: serviceConfig.apiKey ? 'SET' : 'EMPTY' }
+      : 'none');
     if (serviceConfig && serviceConfig.enabled && typeof serviceConfig.apiKey === 'string' && serviceConfig.apiKey.trim()) {
       enabled.push({ id, apiKey: serviceConfig.apiKey.trim(), service: definition });
       console.log('[DMM] Enabled service:', id);
@@ -412,7 +420,9 @@ function makeStream(item, config, baseUrl) {
   if (playService) {
     const entry = config._debridMap[playService];
     const token = Buffer.from(JSON.stringify({ s: playService, k: entry.apiKey })).toString('base64url');
-    stream.url = `${baseUrl}/play/${token}/${item.infoHash}/${item.fileIdx == null ? 'null' : item.fileIdx}`;
+    const filename = item.filename || item.title || '';
+    const filenameParam = filename ? `?filename=${encodeURIComponent(filename)}` : '';
+    stream.url = `${baseUrl}/play/${token}/${item.infoHash}/${item.fileIdx == null ? 'null' : item.fileIdx}${filenameParam}`;
   } else if (item.infoHash) {
     stream.infoHash = item.infoHash;
     if (item.fileIdx != null) stream.fileIdx = item.fileIdx;
@@ -774,7 +784,7 @@ function makeConfigureHtml(configParam, baseUrl) {
             showAudioLanguages: true, showSubtitles: true, showHdr: true, showAudioFormat: true,
             showDuration: true, showPackInfo: true
           },
-          sorting: { mode: 'cache-seeders', limit: 100 },
+          sorting: { mode: 'cache-seeders', limit: 0 },
           debrid: {
             hideUncached: false, prioritizeCached: true,
             services: {
@@ -1126,10 +1136,9 @@ app.get('/play/:token/:hash/:fileIdx', async (req, res) => {
 
   const { token, hash, fileIdx } = req.params;
 
-let payload;
+  let payload;
   try {
     const decoded = Buffer.from(token, 'base64url').toString('utf-8');
-    console.log('[play] Raw decoded token:', decoded);
     payload = JSON.parse(decoded);
   } catch (e) {
     console.error('[play] Token decode error:', e.message);
@@ -1138,7 +1147,7 @@ let payload;
 
   const serviceId = payload && payload.s;
   const apiKey = payload && payload.k;
-  console.log('[play] Parsed token:', { serviceId, apiKey: apiKey ? 'SET' : 'NOT SET', rawApiKey: payload.k });
+  console.log('[play] Parsed token:', { serviceId, apiKey: apiKey ? 'SET' : 'NOT SET' });
   const definition = DEBRID_SERVICES[serviceId];
   console.log('[play] DEBRID_SERVICES keys:', Object.keys(DEBRID_SERVICES), 'serviceId:', serviceId, 'definition:', definition ? 'FOUND' : 'NOT FOUND', 'supportsResolve:', supportsResolve(serviceId));
   if (!definition || !supportsResolve(serviceId) || !apiKey) {
@@ -1149,7 +1158,7 @@ let payload;
   }
 
   const parsedIdx = fileIdx === 'null' || fileIdx === '' ? null : Number.parseInt(fileIdx, 10);
-  const timeoutMs = Number(process.env.RESOLVE_TIMEOUT_MS) || 20000;
+  const timeoutMs = Math.min(Math.max(Number(process.env.RESOLVE_TIMEOUT_MS) || 15000, 5000), 30000);
 
   console.log(`[play] Resolving ${serviceId}/${hash}/${fileIdx} (filename: ${req.query.filename || 'none'})`);
   try {
@@ -1166,12 +1175,16 @@ let payload;
   } catch (err) {
     const message = err && err.message ? err.message : String(err);
     console.error(`[play] ${serviceId}/${hash}/${fileIdx}: ${message}`);
-    // Provide specific error for 451
+    // Provide specific error for 451 and rate limits
     let status = 502;
     let responseMsg = `Could not resolve this stream via ${definition.label}: ${message}`;
     if (message.includes('451') || message.includes('unavailable for legal reasons')) {
       status = 451;
       responseMsg = `Stream unavailable for legal reasons (451) - content blocked by ${definition.label}`;
+    } else if (message.includes('429') || /rate limit/i.test(message)) {
+      status = 429;
+      responseMsg = `${definition.label} is rate limiting this server (429). Try again in a moment or use P2P playback.`;
+      res.set('Retry-After', '30');
     }
     res.status(status).send(responseMsg);
   }
@@ -1212,12 +1225,16 @@ async function handleStreamRequest(req, res, config, configParam) {
 
     console.log(`[stream] ${label} ${type}/${id} timeout=${timeoutMs}ms sort=${config.sorting.mode} limit=${limit == null ? 'unlimited' : limit} hideUncached=${config.debrid.hideUncached} keys=[${checkableServices.map((service) => service.id).join(',')}]`);
 
+    const requests = ADDONS.flatMap((addon) =>
+      buildStreamRequests(addon, imdbId, type, season, episode)
+    );
+
     const settled = await Promise.allSettled(
-      ADDONS.map(async (addon) => {
-        const streamUrl = buildStreamUrl(addon.baseUrl, imdbId, type, season, episode);
-        const body = await fetchJsonWithTimeout(streamUrl, addon.name, timeoutMs);
+      requests.map(async (request) => {
+        const { addon, url, configured } = request;
+        const body = await fetchJsonWithTimeout(url, addon.name, timeoutMs);
         const { items, stats } = parseStreamsDetailed(body, { id: 'dmm', name: 'DMM' }, imdbId, true, false, null);
-        return { name: addon.name, items, stats };
+        return { name: addon.name, configured, items, stats };
       })
     );
 
@@ -1225,13 +1242,14 @@ async function handleStreamRequest(req, res, config, configParam) {
     let all = [];
     for (const result of settled) {
       if (result.status === 'fulfilled') {
-        const { name, items, stats } = result.value;
+        const { name, configured, items, stats } = result.value;
         const skips = [];
         if (stats.invalidTitle) skips.push(`title:${stats.invalidTitle}`);
         if (stats.invalidHash) skips.push(`hash:${stats.invalidHash}`);
         if (stats.seasonMismatch) skips.push(`season:${stats.seasonMismatch}`);
         if (stats.parseError) skips.push(`parse:${stats.parseError}`);
-        perSource.push(`${name}=${stats.total}${skips.length ? `(${skips.join(',')})` : ''}`);
+        const tag = configured ? 'rd' : 'all';
+        perSource.push(`${name}[${tag}]=${stats.total}${skips.length ? `(${skips.join(',')})` : ''}`);
         all = all.concat(items);
       } else {
         perSource.push(`failed(${result.reason && result.reason.message ? result.reason.message : result.reason})`);
@@ -1244,9 +1262,13 @@ async function handleStreamRequest(req, res, config, configParam) {
     let cacheMap = new Map();
     let checkedServices = [];
     if (checkableServices.length) {
-      const uniqueHashes = [...new Set(merged.map((item) => item.infoHash).filter(Boolean))].slice(0, 300);
+      // Check the hashes the free addons already flagged as cached first, so a
+      // truncated cache check never loses the confirmed cached streams.
+      const flagged = merged.filter((item) => item.freeCached).map((item) => item.infoHash);
+      const others = merged.map((item) => item.infoHash);
+      const uniqueHashes = [...new Set([...flagged, ...others].filter(Boolean))].slice(0, 400);
       const budget = Math.max(1500, Math.min(timeoutMs - 500, 4500));
-      console.log(`[stream] cache-check: checking ${uniqueHashes.length} unique hashes against ${checkableServices.map(s => s.id).join(', ')}`);
+      console.log(`[stream] cache-check: checking ${uniqueHashes.length} unique hashes (${new Set(flagged).size} pre-flagged) against ${checkableServices.map(s => s.id).join(', ')}`);
       const cacheResult = await checkCacheForHashes(uniqueHashes, checkableServices, budget);
       cacheMap = cacheResult.map;
       checkedServices = cacheResult.checkedServices || [];
@@ -1294,6 +1316,7 @@ async function handleStreamRequest(req, res, config, configParam) {
     }
     filtered = sortItems(filtered, config);
     const filteredCount = filtered.length;
+    const limitDropped = limit != null ? Math.max(0, filteredCount - limit) : 0;
     if (limit != null) filtered = filtered.slice(0, limit);
 
     const streams = filtered.map((item) => makeStream(item, config, baseUrl));
@@ -1311,7 +1334,7 @@ async function handleStreamRequest(req, res, config, configParam) {
       `[stream] diag ${label} ${type}/${id} sort=${config.sorting.mode} limit=${limit == null ? 'unlimited' : limit} `
       + `raw[${perSource.join(', ')}] total=${all.length} merged=${merged.length} duplicates=${all.length - merged.length} `
       + `cached=${cachedCount}/${merged.length} cache[${cacheSummary}] subs=${subtitleCount} `
-      + `filter{${filterSummary}} kept=${filteredCount} returned=${streams.length} in ${Date.now() - startedAt}ms`
+      + `filter{${filterSummary}} kept=${filteredCount} truncated=${limitDropped} returned=${streams.length} in ${Date.now() - startedAt}ms`
     );
 
     res.json({ streams });

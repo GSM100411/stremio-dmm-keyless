@@ -1,19 +1,19 @@
 # Stremio DMM Keyless Addon
 
-A Stremio addon that fetches Debrid Media Manager (DMM) results using free addons (Torrentio, Peerflix) **without requiring a paid DMM sponsor API key**.
+A Stremio addon that fetches Debrid Media Manager (DMM) results using free addons (Torrentio, Peerflix, TorrentsDB) **without requiring a paid DMM sponsor API key**.
 
 ## How it works
 
 This addon replicates the "keyless" approach from the TorrentRSS Android app:
-1. Uses free Stremio addons (Torrentio, Peerflix) as DMM proxies
-2. Fetches streams directly from their `/stream` endpoints in parallel
+1. Uses free Stremio addons (Torrentio, Peerflix, TorrentsDB) as DMM proxies
+2. Fetches streams directly from their `/stream` endpoints in parallel. Torrentio and Peerflix are queried twice: once with the Real-Debrid provider prefix (cache signal) and once on the plain endpoint (full catalog), because the provider-prefixed view hides non-cached torrents.
 3. Parses and merges results, enriching each stream with DMM-style metadata
 4. Optionally verifies instant availability against your own debrid API keys
 5. No DMM API key required - works completely free
 
 ## Features
 
-- ✅ **No paid API key needed** - uses free Torrentio/Peerflix addons
+- ✅ **No paid API key needed** - uses free Torrentio/Peerflix/TorrentsDB addons
 - ✅ **Movies & Series support** - both types work
 - ✅ **Real Debrid playback resolution** - cached streams play through a server-side `/play` redirect that resolves a direct provider URL (Real-Debrid, AllDebrid, TorBox, Premiumize, Debrid-Link, Offcloud); uncached streams fall back to `infoHash` + `fileIdx` (P2P)
 - ✅ **Readable emoji lines** - `name` shows badge, resolution and source; `title` shows codec/HDR/size/seeders, audio/subs, then pack/filename/provider
@@ -21,8 +21,8 @@ This addon replicates the "keyless" approach from the TorrentRSS Android app:
 - ✅ **Broad subtitle detection** - recognises `sub`/`subs`, `subbed`, `softsub`, `hardsub`, `ESub`, `VOSTFR`, `MULTI`, language-suffixed tags (`SUBPL`, `FRsub`) and bracketed language lists (`[Rus Eng]`); avoids false positives (`resub`, `presub`), uppercase-only `CC`
 - ✅ **Multi-debrid cache badges** - `⚡ RD+`, `☁️ AD+`, `📦 TB+`, `💠 PM+`, `🔗 DL+`, `🌥️ OC+` per stream when API keys are configured
 - ✅ **Generic cache indicator** - shows `✅` from the free addons when no key is set
-- ✅ **Merged results** - combines Torrentio + Peerflix, deduplicates by infoHash
-- ✅ **Configurable sorting & limits** - 9 sort modes including 3-criteria combinations (`Cache → Resolution → Size`, `Cache → Resolution → Seeders`, `Resolution → Cache → Size`); leave Max streams empty for unlimited
+- ✅ **Merged results** - combines Torrentio + Peerflix + TorrentsDB, merges cache signals and deduplicates by infoHash/file variant
+- ✅ **Configurable sorting & limits** - 9 sort modes including 3-criteria combinations (`Cache → Resolution → Size`, `Cache → Resolution → Seeders`, `Resolution → Cache → Size`); unlimited by default, set Max streams to cap the list
 - ✅ **Correct `hideUncached`** - unchecked keeps cached **and** uncached (P2P) streams
 - ✅ **Season/Episode support** - for series (e.g., `tt0944947:1:1`)
 - ✅ **Advanced filters** - quick toggles for 4K/2160p only, 1080p only, REMUX only, DV/HDR10 only, CAM/TS exclusion; dedicated audio & subtitle language include/exclude (CSV, supports `MULTI`)
@@ -73,7 +73,7 @@ https://your-addon/play/<token>/<infoHash>/<fileIdx>
 
 The `token` is a Base64URL payload containing only the service id and that service's API key. When Stremio opens the URL, the server resolves the torrent (add → select file → poll until ready → unlock) and answers with a `302` redirect to the provider's direct download URL. Resolved URLs are cached in memory for 45 minutes.
 
-If no key is configured, or the stream is not confirmed cached, the addon keeps using the classic `infoHash` + `fileIdx` fields so Stremio can play it as P2P. If resolution fails at play time the route returns `502` with a readable message instead of silently falling back to a third party.
+If no key is configured, or the stream is not confirmed cached, the addon keeps using the classic `infoHash` + `fileIdx` fields so Stremio can play it as P2P. If resolution fails at play time the route fails fast with a readable message instead of silently falling back to a third party: `451` for legally blocked content, `429` for provider rate limits, `502` for other resolution errors. A 429 is retried at most once (500 ms); 451 is never retried.
 
 > The playback token contains your API key. Treat generated stream URLs as private, and note that anyone holding one can use the key until the token is rotated (change the key / manifest URL).
 
@@ -127,9 +127,9 @@ Each `/stream` request logs a detailed summary:
 
 ```
 [stream] diag custom movie/tt0111161 sort=cache-resolution-size limit=unlimited
-  raw[Torrentio=238(title:2,hash:0),Peerflix=125(title:1,hash:0)]
-  total=363 merged=309 duplicates=54 cached=96/309 cache[realdebrid:42,alldebrid:12]
-  subs=52 filter{hideUncached:0,excludeCam:0,only4k:12} kept=297 returned=100 in 1842ms
+  raw[Torrentio[rd]=238(title:2,hash:0),Torrentio[all]=500,Peerflix[rd]=125,Peerflix[all]=174,TorrentsDB[all]=96]
+  total=1133 merged=601 duplicates=532 cached=103/601 cache[realdebrid:42,alldebrid:12]
+  subs=88 filter{hideUncached:0,excludeCam:3,only4k:12} kept=597 truncated=0 returned=597 in 1842ms
 ```
 
 Fields:
@@ -218,13 +218,13 @@ docker run -p 7000:7000 stremio-dmm-keyless
 ## Limitations
 
 - No DMM Torznab API features (requires sponsor key)
-- Relies on Torrentio/Peerflix uptime
+- Relies on Torrentio/Peerflix/TorrentsDB uptime
 - Debrid cache checks depend on each provider's public API; Real-Debrid/AllDebrid may restrict instant availability and the addon then falls back to the free addon signal
-- Playback resolution depends on the provider's API and on the stream actually being cached; if the torrent needs downloading, the `/play` route waits until the timeout and then returns `502`
+- Playback resolution depends on the provider's API and on the stream actually being cached; 451/401/403 fail immediately, 429 is retried once, and an uncached torrent returns `502` after the resolution timeout
 - Highway has no automatic cache-check endpoint and no playback resolver (key can be stored but there is no `HW+` badge or `/play` URL)
 - Metadata fetched from TMDB by Stremio, not DMM
 
 ## Credits
 
 Based on the keyless DMM implementation from [TorrentRSS](https://github.com/andcode/TorrentRSS) Android app.
-Uses free addons: [Torrentio](https://torrentio.strem.fun) and [Peerflix](https://addon.peerflix.mov).
+Uses free addons: [Torrentio](https://torrentio.strem.fun), [Peerflix](https://addon.peerflix.mov) and [TorrentsDB](https://torrentsdb.com).
